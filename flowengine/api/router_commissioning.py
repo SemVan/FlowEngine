@@ -130,7 +130,7 @@ async def period(body: Period, ctx: Context):
 
 
 @router.get("/active")
-async def active(ctx: Context):
+def active(ctx: Context):
     previous = None
     if ctx.profile_name != "default":
         with suppress(HTTPException):
@@ -259,14 +259,14 @@ async def referenced_jog(body: ReferencedMove, ctx: Context):
 
 
 @router.post("/profiles/{name}/observations")
-async def observation(name: str, body: Observation):
+def observation(name: str, body: Observation):
     if body.kind not in {*CHECKS, "reference_result", "motion_result", "period_result"}:
         raise HTTPException(400, "unknown check; use a key from /api/commissioning/active")
     return record(saved(name), body.kind, body.device, body.notes, body.data, body.passed)
 
 
 @router.post("/profiles/{name}/pump")
-async def pump_result(name: str, body: PumpResult):
+def pump_result(name: str, body: PumpResult):
     profile = saved(name)
     pump = next((p for p in profile.device_map.pumps if p.name == body.name), None)
     if not body.confirmed or pump is None:
@@ -301,7 +301,7 @@ async def pump_result(name: str, body: PumpResult):
 
 
 @router.post("/profiles/{name}/valve")
-async def valve_result(name: str, body: ValveResult):
+def valve_result(name: str, body: ValveResult):
     profile = saved(name)
     valve = next((v for v in profile.device_map.valves if v.name == body.name), None)
     if not body.confirmed or valve is None:
@@ -341,7 +341,7 @@ async def valve_result(name: str, body: ValveResult):
 
 
 @router.get("/profiles/{name}/readiness")
-async def readiness(name: str, ctx: Context):
+def readiness(name: str, ctx: Context):
     profile = saved(name)
     digest = fingerprint(profile)
     procedures_digest = procedures_fingerprint()
@@ -413,7 +413,7 @@ async def readiness(name: str, ctx: Context):
 
 
 @router.get("/profiles/{name}/bundle")
-async def export_bundle(name: str):
+def export_bundle(name: str):
     return {
         "format": "flowengine-handoff-v1",
         "profile": saved(name).model_dump(mode="json"),
@@ -422,7 +422,7 @@ async def export_bundle(name: str):
 
 
 @router.post("/import")
-async def import_bundle(body: Bundle):
+def import_bundle(body: Bundle):
     names = [p.name for p in body.procedures]
     if len(names) != len(set(names)):
         raise HTTPException(400, "duplicate procedure names")

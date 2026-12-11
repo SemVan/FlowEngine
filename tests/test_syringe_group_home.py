@@ -95,6 +95,27 @@ class StreamingPairController(PairController):
         await super()._handle(payload)
 
 
+@pytest.mark.parametrize("referenced", [False, True])
+async def test_home_releases_pressed_edge_only_with_a_live_reference(referenced):
+    sender, transport, _ = await stack()
+    transport.physical["X"] = transport._positions["X"] = 0
+    if referenced:
+        sender._motion.mark_referenced("X", 0)
+        sender._reference_counts["X"] = 0
+    try:
+        if referenced:
+            result = await sender.home(["X"])
+            assert result["X"]["referenced"]
+            assert next(c for c in transport.commands if c.startswith("G1 ")) == "G1 X1.000000 F120.000"
+            assert not (await sender.read_endstops())["x_min"]
+        else:
+            with pytest.raises(ValueError, match="сторона нажатия неизвестна"):
+                await sender.home(["X"])
+            assert not any(c.startswith("G1 ") for c in transport.commands)
+    finally:
+        await transport.close()
+
+
 async def stack():
     device, runtime = pair_map(), RuntimeParams()
     transport = PairController()

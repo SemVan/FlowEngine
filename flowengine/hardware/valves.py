@@ -1,4 +1,4 @@
-"""краны: общий вход концевиков, двигаем только один за раз"""
+"""краны с общим входом концевиков"""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from flowengine.errors import ControllerError, StateError
+from flowengine.hardware.coordinated import independent_segments
 from flowengine.hardware.endstop_seek import _normal_quickstop, seek_switch
+from flowengine.hardware.motion_timing import motion_budget
 
 
 class _ValveHomeCancelled(StateError):
@@ -106,7 +108,7 @@ class ValveSubsystem:
             "active_valve": self.active_valve, "busy": self.lock.locked(), "phase": self.phase}
 
     @asynccontextmanager
-    async def operation(self, name, state, *, allow_pressed=False, release_after=False):
+    async def operation(self, name, state, *, allow_pressed=False, release_after=False, group=()):
         cfg = self.config(name)
         if self.lock.locked():
             raise StateError("Another valve operation is active")
@@ -114,9 +116,10 @@ class ValveSubsystem:
             # если вход уже нажат, ещё неизвестно, какой кран держит сигнал
             if await self.read() and not allow_pressed:
                 raise StateError("Shared valve endstop TRIGGERED / SOURCE UNKNOWN; use service release")
-            self.active_valve = cfg.name
+            self.active_valve = None if group else cfg.name
             st = self.states[cfg.name]
-            st.state, st.error = state, None
+            for item in group or (cfg,):
+                self.states[item.name].state, self.states[item.name].error = state, None
             if release_after:
                 self.active_service = cfg.name
                 st.service_release = "PENDING"
@@ -154,6 +157,13 @@ class ValveSubsystem:
                     raise
                 raise
             except BaseException as exc:
+                if group:
+                    if not self.sender._q.faulted:
+                        await self.sender.abort(release_all=True)
+                    for item in group:
+                        state = self.states[item.name]
+                        state.state, state.current, state.error = "FAULT", "UNKNOWN", str(exc)
+                    raise
                 cfg = self.config(self.active_valve or cfg.name)
                 st = self.states[cfg.name]
                 st.state, st.current, st.error = "FAULT", "UNKNOWN", str(exc)
@@ -209,7 +219,7 @@ class ValveSubsystem:
         return positions[cfg.axis]
 
     async def finite_move(self, cfg, target, speed, *, release=False):
-        """опрашиваем вход и M114 R на ходу; M400 отправляем только после достижения цели"""
+        """плавный ход крана с контролем общего входа"""
         start = await self.position(cfg)
         if not all(math.isfinite(x) for x in (target, speed)) or speed <= 0:
             raise ValueError("finite target and positive speed required")
@@ -217,9 +227,18 @@ class ValveSubsystem:
         initially_pressed = await self.read()
         if initially_pressed and not release:
             raise ControllerError("Shared valve endstop unexpectedly TRIGGERED")
+        continuous = (self.sender._q.transport_name != "mock" and not release
+                      and self.states[cfg.name].state == "MOVING")
+        budget = None
+        if continuous:
+            settings = await self.sender._q.send("M503", timeout=self.sender._timeouts.diagnostics)
+            override = await self.sender._q.send("M220", timeout=self.sender._timeouts.diagnostics)
+            budget = motion_budget([{"targets": {cfg.axis: target}, "feedrate": speed}],
+                                   {cfg.axis: start}, settings.raw, override.raw)
         await self.sender._q.send("G90", timeout=self.sender._timeouts.diagnostics)
+        started = asyncio.get_running_loop().time()
         await self.sender._q.send(f"G1 {cfg.axis}{target:.6f} F{speed:.3f}", timeout=self.sender._timeouts.move)
-        deadline = asyncio.get_running_loop().time() + abs(target - start) * 60 / speed + 3
+        deadline = started + (budget if budget is not None else abs(target - start) * 60 / speed + 3)
         while True:
             pressed = await self.read()
             if release and not pressed:
@@ -229,6 +248,15 @@ class ValveSubsystem:
                 self.source = cfg.name
                 await self.quickstop(cfg)
                 raise ControllerError("Unexpected shared valve endstop; REFERENCE_LOST / FAULT")
+            if continuous:
+                if asyncio.get_running_loop().time() >= deadline:
+                    await self.sender._q.send("M410", timeout=max(3, self.sender._timeouts.diagnostics))
+                    settled = await self.position(cfg)
+                    if abs(settled - target) > .02:
+                        raise ControllerError("Кран не достиг заданной позиции после непрерывного хода")
+                    break
+                await asyncio.sleep(.04)
+                continue
             report = await self.sender._q.send("M114 R", timeout=self.sender._timeouts.diagnostics)
             actual = (report.position or {}).get(cfg.axis)
             if actual is None:
@@ -336,6 +364,60 @@ class ValveSubsystem:
             await self.finite_move(cfg, cfg.position_a if position == "A" else cfg.position_b,
                                     speed)
             st.state, st.current = "REFERENCED", position
+
+    async def set_valves(self, positions, *, feedrates=None, acceleration=None):
+        configs = [self.config(name) for name in positions]
+        axes = [cfg.axis for cfg in configs]
+        if len(set(axes)) < 2 or len(set(axes)) != len(axes):
+            raise ValueError("Выберите минимум два разных крана")
+        if any(len(axis) != 1 or axis == "E" for axis in axes):
+            raise ValueError("Для совместного переключения нужны буквенные оси")
+        if len({self.sender._map.axis(axis).units for axis in axes}) != 1:
+            raise ValueError("Для совместного переключения нужны одинаковые единицы осей")
+        slots, targets, rates = {}, {}, {}
+        for name, cfg in zip(positions, configs, strict=True):
+            slot = cfg.position_slot(positions[name])
+            target = cfg.position(slot)
+            if not cfg.calibrated or target * self.direction(cfg) >= 0:
+                raise ValueError(f"{cfg.name}: задайте положение A/B вне концевика")
+            slots[cfg.name] = slot
+            targets[cfg.axis] = target
+            requested = feedrates[name] if feedrates is not None else None
+            rates[cfg.axis] = self.sender._motion.plan_absolute(cfg.axis, target, requested).feedrate
+            if requested is not None and requested > rates[cfg.axis]:
+                raise ValueError(f"{cfg.axis}: заданная скорость выше предела")
+
+        async def check_open():
+            if await self.read():
+                raise ControllerError("Общий концевик кранов сработал, привязка потеряна")
+
+        async with self.operation(configs[0].name, "MOVING", group=configs):
+            await self.sender.hold_references()
+            starts = await self.sender.wait_idle()
+            starts = {axis: starts[axis] for axis in axes}
+            distances = {axis: abs(target - starts[axis]) for axis, target in targets.items()}
+            seconds = max(distances[axis] * 60 / rates[axis] for axis in axes)
+            if feedrates is not None:
+                segments, durations = independent_segments(starts, targets, rates)
+            if seconds > 0:
+                if feedrates is None:
+                    feedrate = 60 * math.hypot(*distances.values()) / seconds
+                    segments = [{"targets": targets, "feedrate": feedrate}]
+                async with self.sender.acceleration(acceleration, axes):
+                    await check_open()
+                    await self.sender._q.send("G90", timeout=self.sender._timeouts.diagnostics)
+                    await self.sender._send_motion_path(segments, starts, check_shared_endstop=check_open)
+                    await self.sender.wait_idle()
+            await check_open()
+            for name, slot in slots.items():
+                self.states[name].state, self.states[name].current = "REFERENCED", slot
+        result = {"positions": slots, "nominal_duration_s": seconds}
+        if feedrates is not None:
+            result.update(segments=segments, motion_complete=True,
+                          axes={a: {"target": targets[a], "feedrate": rates[a],
+                                    "nominal_duration_s": durations[a],
+                                    "position": self.sender._motion.positions[a]} for a in axes})
+        return result
 
     async def calibrate(self, name):
         async with self.operation(name, "HOMING") as (cfg, st):

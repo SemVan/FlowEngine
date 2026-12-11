@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from flowengine.api.deps import AppContext, get_ctx
 from flowengine.config import REPO_CONFIG_DIR
-from flowengine.config_store import find_saved, list_saved, load_yaml, save_yaml
+from flowengine.config_store import display_file, find_saved, list_saved, load_yaml, save_yaml, saved_path, validate_name
 from flowengine.errors import ConfigError
 from flowengine.schemas import ConfigurationProfile, RackConfig
 from flowengine.loaders import load_device_map, load_runtime, load_modes
@@ -48,12 +49,12 @@ async def default_profile():
 
 
 @router.get("/config/profiles")
-async def profiles():
-    return [_summary(path, ConfigurationProfile) for path in list_saved("profiles")]
+def profiles():
+    return _summaries("profiles", list_saved("profiles"), ConfigurationProfile)
 
 
 @router.get("/config/profiles/{name}")
-async def get_profile(name: str):
+def get_profile(name: str):
     try:
         return load_yaml(find_saved("profiles", name), ConfigurationProfile).model_dump()
     except ConfigError as exc:
@@ -61,7 +62,7 @@ async def get_profile(name: str):
 
 
 @router.put("/config/profiles/{name}")
-async def put_profile(name: str, profile: ConfigurationProfile):
+def put_profile(name: str, profile: ConfigurationProfile):
     if name == "default":
         raise HTTPException(400, "default is reserved; choose a personal profile name")
     if profile.name != name:
@@ -100,18 +101,14 @@ async def racks():
     paths.extend(
         path for path in sorted((REPO_CONFIG_DIR / "racks").glob("*.yaml")) if path.name not in seen
     )
-    return [_summary(path, RackConfig) for path in paths]
+    return _summaries("racks", paths, RackConfig)
 
 
 @router.get("/config/racks/{name}")
 async def get_rack(name: str):
     try:
-        try:
-            path = find_saved("racks", name)
-        except ConfigError:
-            path = REPO_CONFIG_DIR / "racks" / f"{name}.yaml"
-            if not path.is_file():
-                raise ConfigError(f"rack {name!r} not found") from None
+        name = validate_name(name)
+        path = saved_path("racks", name) or REPO_CONFIG_DIR / "racks" / f"{name}.yaml"
         return load_yaml(path, RackConfig).model_dump()
     except ConfigError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -145,9 +142,17 @@ async def plan_rack(name: str, cells: list[str]):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _summary(path, model):
+def _summaries(kind, paths, model):
+    counts = Counter(path.stem for path in paths)
+    return [_summary(kind, path, model, counts[path.stem] > 1) for path in paths]
+
+
+def _summary(kind, path, model, duplicate):
+    file = display_file(kind, path)
+    if duplicate:
+        return {"name": path.stem, "file": file, "ok": False, "error": "Повторяющееся имя файла"}
     try:
         item = load_yaml(path, model)
-        return {"name": item.name, "description": item.description, "ok": True}
+        return {"name": item.name, "file": file, "description": item.description, "ok": True}
     except ConfigError as exc:
-        return {"name": path.stem, "ok": False, "error": str(exc)}
+        return {"name": path.stem, "file": file, "ok": False, "error": str(exc)}

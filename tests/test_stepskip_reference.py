@@ -68,6 +68,27 @@ async def test_reference_check_detects_physical_offset_and_invalidates_reference
         await transport.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shift", [0, .35])
+async def test_reference_check_both_edges(shift):
+    device, runtime, transport, queue, motion, sender = await make_sender()
+    try:
+        await sender.home(["Y"])
+        transport.lower_contact += shift
+        report = (await sender.check_reference(["Y"], tolerance_steps=8, both_endstops=True))["Y"]
+        assert report["endstops"]["home_start"]["side"] == "motor"
+        assert report["endstops"]["opposite"]["side"] == "far"
+        if shift:
+            assert report["endstops"]["opposite"]["status"] == "STEP_LOSS"
+            assert "home_return" not in report["endstops"]
+            assert not motion.homed["Y"]
+        else:
+            assert report["endstops"]["home_return"]["status"] == "OK"
+            assert motion.homed["Y"]
+    finally:
+        await transport.close()
+
+
 @asynccontextmanager
 async def stepskip_api():
     device, runtime, transport, queue, motion, sender = await make_sender()
@@ -96,7 +117,7 @@ async def test_stepskip_api_requires_home_then_reports_ok():
         assert "Home" in refused.text
 
         await ctx.sender.home(["Y"])
-        started = await client.post("/api/stepskip/start", json={"axes": ["Y"], "tolerance_steps": 8})
+        started = await client.post("/api/stepskip/start", json={"axes": ["Y"], "tolerance_steps": 8, "both_endstops": True})
         assert started.status_code == 200, started.text
         job_id = started.json()["job_id"]
         for _ in range(500):
@@ -109,4 +130,5 @@ async def test_stepskip_api_requires_home_then_reports_ok():
         assert body["state"] == "completed", body
         assert body["result"]["status"] == "OK"
         assert body["result"]["axes"]["Y"]["referenced"] is True
+        assert set(body["result"]["axes"]["Y"]["endstops"]) == {"home_start", "opposite", "home_return"}
         assert ctx.state.state == State.CONNECTED_IDLE

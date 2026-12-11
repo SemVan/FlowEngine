@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { renderHardwareForms, applyHardwareForms } from "./hardware-config.js";
+import { renderHardwareForms, applyHardwareForms } from "./hardware-config.js?v=3";
 
 const profileEditor = document.getElementById('config-editor');
 const profileResult = document.getElementById('config-result');

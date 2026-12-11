@@ -68,6 +68,19 @@ async def test_two_valves_cannot_move_at_once_and_home_all_is_exclusive():
     assert not (await sender.read_endstops())["z_min"]
 
 
+async def test_shared_valve_input_ignores_unmapped_axis_flags(monkeypatch):
+    sender, transport = await stack()
+    async def switches():
+        return {"z_min": transport.valve_mechanical["C"] >= 0, "c_min": True}
+    monkeypatch.setattr(sender, "read_endstops", switches)
+    try:
+        assert not await sender.valves.read()
+        transport.valve_mechanical["C"] = 0
+        assert await sender.valves.read()
+    finally:
+        await transport.close()
+
+
 async def test_startup_pressed_is_unknown_and_no_home_motor_starts():
     sender, transport = await stack()
     transport.valve_mechanical["B"] = 0
@@ -83,6 +96,40 @@ async def test_startup_pressed_is_unknown_and_no_home_motor_starts():
     assert not any(c.startswith(("G1 A", "G1 C")) for c in transport.commands)
     await sender.home_valve("sample")
     assert sender._motion.homed["C"]
+
+
+@pytest.mark.parametrize("trip", [False, True])
+async def test_group_valves_switch_in_one_move_and_stop_on_shared_input(trip, monkeypatch):
+    sender, transport = await stack()
+    for axis in "ABC":
+        sender._motion.mark_referenced(axis, -3)
+        transport._positions[axis] = transport.valve_mechanical[axis] = -3
+    handle = transport._handle
+
+    async def trip_after_move(command):
+        await handle(command)
+        if trip and command.startswith("G1 "):
+            transport.valve_endstop_stuck = True
+
+    monkeypatch.setattr(transport, "_handle", trip_after_move)
+    try:
+        switches = {"wash_valve": "A", "sample_valve": "B"}
+        if trip:
+            with pytest.raises(ControllerError, match="концевик"):
+                await sender.valves.set_valves(switches)
+            assert "M410" in transport.commands
+            assert not any(sender._motion.homed.values())
+            assert not any(transport.driver_enabled.values())
+            assert sender.valves.snapshot()["shared_valve_endstop"]["source"] == "UNKNOWN"
+        else:
+            assert (await sender.valves.set_valves(switches))["positions"] == switches
+            assert sender.valves.states["sample_valve"].current == "B"
+            assert transport.soft_endstops
+        assert [c for c in transport.commands if c.startswith("G1 ")] == [
+            "G1 A-1.000000 C-2.000000 F134.164"
+        ]
+    finally:
+        await transport.close()
 
 
 async def test_go_requires_reference_and_keeps_calibration():

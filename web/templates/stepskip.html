@@ -3,14 +3,14 @@
 <section class="panel">
   <h2>Проверка возврата / возможных пропусков шагов X/Y</h2>
   <p>
-    Проверка использует тот же физический концевик и тот же точный latch, что Home.
-    FlowEngine сравнивает Marlin <b>Count</b> в точке повторного касания с эталоном,
-    сохранённым последним Home.
+    Для каждой оси проверка проходит от стороны HOME до противоположного концевика и обратно.
+    FlowEngine сравнивает Marlin <b>Count</b> в точках повторного касания с эталоном HOME
+    и сохранённым ходом между концами.
   </p>
   <p class="hint">
     Перед проверкой ось должна быть откалибрована и иметь <b>REFERENCED</b>.
-    Ось сама идёт на выбранный Home-край: быстрый поиск → освобождение → backoff →
-    медленный точный подход. Координатного safe range здесь нет.
+    Для первого замера после парковки выполните физический HOME, чтобы получить свежий эталон Count.
+    <a href="/#home-offsets">Настроить отход после концевика</a>
   </p>
 
   <div class="controls" style="align-items:end; gap:12px; flex-wrap:wrap;">
@@ -35,5 +35,5 @@
 </section>
 {% endblock %}
 {% block scripts %}
-<script type="module" src="/static/js/panels/stepskip.js"></script>
+<script type="module" src="/static/js/panels/stepskip.js?v=2"></script>
 {% endblock %}

@@ -8,23 +8,27 @@
   <link rel="stylesheet" href="/static/css/base.css" />
   <link rel="stylesheet" href="/static/css/panels.css" />
   <link rel="stylesheet" href="/static/css/fluidics.css" />
-  <link rel="stylesheet" href="/static/css/personal.css" />
+  <link rel="stylesheet" href="/static/css/personal.css?v=5" />
 </head>
 <body>
   <header class="topbar">
-    <h1><span class="brand-icon">F</span> FlowEngine <small>PERSONAL WORKSPACE</small></h1>
-    <nav>
-      <a href="/">◈ &nbsp; Управление</a>
-      <a href="/procedures">▷ &nbsp; Сценарии</a>
-      <a href="/sensors">∿ &nbsp; АЦП и датчики</a>
-      <a href="/config">⚙ &nbsp; Мои профили</a>
-      <a href="/config/editor" target="_blank" rel="noopener">✎ &nbsp; Редактор YAML ↗</a>
-      <a href="/terminal" target="_blank" rel="noopener">›_ &nbsp; G-code ↗</a>
-      <a href="/calibration">⇄ &nbsp; Калибровка X / Y</a>
-      <a href="/valves">↔ &nbsp; Valves · Краны</a>
-      <a href="/commissioning">⚒ &nbsp; Наладка</a>
-      <a href="/commissioning/results">▤ &nbsp; Результаты наладки</a>
-      <a href="/stepskip">⌁ &nbsp; Тест шагов</a>
+    <div class="nav-brand"><h1>FlowEngine</h1><button id="nav-toggle" type="button" aria-label="Свернуть навигацию" aria-controls="main-navigation" aria-expanded="true" title="Свернуть навигацию">☰</button></div>
+    <nav id="main-navigation" aria-label="Разделы FlowEngine">
+      <a href="/">Управление</a>
+      <a href="/procedures">Конструктор процедур</a>
+      <a href="/config/editor" target="_blank" rel="noopener">Редактор YAML ↗</a>
+      <a href="/terminal" target="_blank" rel="noopener">Терминал G-code ↗</a>
+      <details class="service-nav">
+        <summary>Наладка и профили</summary>
+        <a href="/valves">Положения кранов</a>
+        <a href="/calibration">Калибровка X/Y</a>
+        <a href="/stepskip">Тест шагов X/Y</a>
+        <a href="/#home-offsets">Отход от концевиков</a>
+        <a href="/config">Профили и коэффициенты</a>
+        <a href="/sensors">Датчики</a>
+        <a href="/commissioning">Наладка</a>
+        <a href="/commissioning/results">Результаты измерений</a>
+      </details>
     </nav>
     <div class="status">
       <span id="connection-dot" class="dot dot-unknown" title="connection"></span>
@@ -38,12 +42,13 @@
   </main>
   <footer class="logbar">
     <button id="abort-btn" type="button">■ СТОП · M410</button>
+    <span id="stop-status" role="alert"></span>
     <button id="reconnect-btn" type="button" hidden title="Переподключить плату с текущим профилем после физической остановки">↻ Переподключить</button>
     <span id="reconnect-status" role="status" aria-live="polite"></span>
     <ul id="log-tail"></ul>
   </footer>
-  <script type="module" src="/static/js/main.js"></script>
-  <script type="module" src="/static/js/personal.js"></script>
+  <script type="module" src="/static/js/main.js?v=2"></script>
+  <script type="module" src="/static/js/personal.js?v=3"></script>
   <script type="module" src="/static/js/serial-terminal.js?v=1"></script>
   {% block scripts %}{% endblock %}
 </body>

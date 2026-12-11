@@ -65,6 +65,7 @@ class MockTransport(Transport):
         self.step_loss_direction: int | None = None
         self.probe_stuck: bool | None = None
         self.driver_enabled: dict[str, bool] = {}
+        self.driver_current_ma = dict.fromkeys("XYZABCUV", 600)
         self.stepper_timeout_s = 120.0
         self._steps_per_unit: dict[str, float] = defaultdict(lambda: 80.0)
         self._counts: dict[str, int] = defaultdict(int)
@@ -204,7 +205,13 @@ class MockTransport(Transport):
             await self._inbox.put("ok T:25.0 /0.0 (512.0) T0:25.0 /0.0 (512.0) B:24.5 /0.0 (520.0)")
             return
         if p.startswith("M503"):
+            await self._inbox.put("echo: M203 " + " ".join(f"{a}20" for a in self._steps_per_unit if len(a) == 1))
+            await self._inbox.put("echo: M201 " + " ".join(f"{a}100" for a in self._steps_per_unit if len(a) == 1))
             await self._inbox.put("echo: M204 " + " ".join(f"{k}{v:.3f}" for k,v in self._acceleration.items()))
+            await self._inbox.put("ok")
+            return
+        if p == "M220":
+            await self._inbox.put("FR:100%")
             await self._inbox.put("ok")
             return
         if p.startswith("M204"):
@@ -240,12 +247,19 @@ class MockTransport(Transport):
                 self.mechanical[a] = contact
             await self._inbox.put("ok")
             return
+        if p.startswith("M906"):
+            for axis, value in _AXIS_TOKEN.findall(p):
+                self.driver_current_ma[axis] = int(value)
+            if p == "M906":
+                for axis, value in self.driver_current_ma.items():
+                    await self._inbox.put(f"{axis} driver current: {value}")
+            await self._inbox.put("ok")
+            return
         if (
             p.startswith("M400")
             or p.startswith("M105")
             or p.startswith("M201")
             or p.startswith("M203")
-            or p.startswith("M906")
         ):
             await self._inbox.put("ok")
             return

@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, request } from "./api.js?v=3";
 
 const panel = document.getElementById("instrument-home-panel");
 if (panel) {
@@ -11,6 +11,12 @@ if (panel) {
   const message = document.getElementById("instrument-home-status");
   const references = document.getElementById("instrument-home-references");
   const readCurrents = document.getElementById("instrument-read-currents");
+  const offsets = document.getElementById("instrument-home-offsets");
+  function showOffsetSettings() {
+    if (location.hash === "#home-offsets") offsets.closest("details").open = true;
+  }
+  showOffsetSettings();
+  window.addEventListener("hashchange", showOffsetSettings);
   let axes = [];
   let busy = false;
   let refreshing = false;
@@ -26,33 +32,30 @@ if (panel) {
       start.disabled = busy || !idle || !missing.length || !state.motion_enabled;
       start.textContent = missing.length ? "Подготовить ненайденные нули · HOME" : "Нули найдены · можно работать";
       release.disabled = busy || !idle;
-      sessionStart.disabled = busy || !idle || !parking.saved_parking || !missing.length;
+      sessionStart.hidden = !parking.saved_parking || !missing.length;
+      sessionStart.disabled = busy || !idle;
       finish.disabled = busy || !idle || !parking.configured || missing.length > 0 || !state.motion_enabled;
       capture.disabled = busy || !idle || missing.length > 0;
-      sessionStart.textContent = !missing.length ? parking.reference_source === "saved_parking" ? "Готов из парковки" : "Сессия готова" : "Начать из парковки";
       document.getElementById("instrument-parking-positions").textContent = parking.configured
         ? "Парковка: " + Object.entries(parking.positions).map(([axis, value]) => `${axis}: ${value}`).join(" · ")
-        : "Парковка ещё не задана. Откройте настройку ниже: выставьте узлы и запомните положения один раз.";
+        : "Парковка ещё не задана. Выставьте узлы и запомните их положения один раз.";
       readCurrents.disabled = busy || !idle;
+      offsets.querySelectorAll("input, button").forEach(control => { control.disabled = busy || !idle; });
       cancel.disabled = state.state !== "homing";
       references.textContent = axes.map(axis => `${axis}: ${state.homed?.[axis] ? "привязка есть" : parking.saved_parking ? "парковка сохранена" : "нет привязки"}`).join(" · ");
       if (state.state === "homing") message.textContent = state.detail || "Ищем нули…";
-      else if (!busy) message.textContent = notice || (procedure.running ? "Выполняется процедура." : idle ? missing.length ? parking.saved_parking ? "Припаркован, моторы отпущены. Следующая сессия начнётся из парковки без HOME." : "Для первой сессии восстановите нули, затем настройте парковку." : "Готов к процедурам. В конце нажмите «Припарковать и завершить сессию»." : state.detail || "Нет связи с платой.");
+      else if (!busy) message.textContent = notice || (procedure.running ? "Выполняется процедура." : idle ? missing.length ? parking.saved_parking ? "Узлы припаркованы, моторы отпущены. Следующая сессия начнётся из парковки." : /Парковка не подтверждена|Автоподготовка остановлена|Узлы в стартовых позициях/.test(state.detail || "") ? state.detail : "Требуется HOME. Откройте настройки парковки и восстановите нули." : parking.reference_source === "saved_parking" ? "Готов к процедурам · привязка восстановлена из парковки." : parking.reference_source === "startup_home" ? "Узлы в стартовых позициях. Можно запускать процедуры." : "Готов к процедурам." : state.detail || "Нет связи с платой.");
     } catch (error) {
       start.disabled = cancel.disabled = release.disabled = true;
       sessionStart.disabled = finish.disabled = capture.disabled = true;
       readCurrents.disabled = true;
+      offsets.querySelectorAll("input, button").forEach(control => { control.disabled = true; });
       message.textContent = `Нет связи: ${error.message}`;
     } finally {
       refreshing = false;
     }
   }
 
-  async function request(path, options) {
-    const response = await fetch(path, options); const data = await response.json();
-    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
-    return data;
-  }
   async function sessionAction(path, text) {
     if (busy) return; busy = true; notice = ""; message.textContent = text;
     sessionStart.disabled = finish.disabled = capture.disabled = true;
@@ -130,7 +133,7 @@ if (panel) {
       const response = await fetch("/api/diagnostics/currents");
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Не удалось прочитать токи");
-      document.getElementById("instrument-currents").textContent = result.raw || "Прошивка не прислала значения токов.";
+      document.getElementById("instrument-currents").textContent = result.raw?.join("\n") || "Прошивка не прислала значения токов.";
     } catch (error) {
       document.getElementById("instrument-currents").textContent = error.message;
     } finally { await refresh(); }
@@ -139,6 +142,44 @@ if (panel) {
   try {
     const config = await api.config();
     axes = config.device_map.axes.filter(axis => axis.kind !== "peristaltic_pump").map(axis => axis.marlin_axis);
+    for (const axis of config.device_map.axes) {
+      const valve = config.device_map.valves.find(item => item.axis === axis.marlin_axis);
+      const calibration = axis.axis_calibration;
+      if (!valve && !calibration) continue;
+      const form = document.createElement("form");
+      const label = document.createElement("label");
+      const unit = axis.units === "mm" ? "мм" : "°";
+      label.textContent = `${axis.marlin_axis} · ${axis.name}, ${unit} (${axis.steps_per_unit} STEP/${unit})`;
+      const input = document.createElement("input");
+      input.type = "number";
+      input.step = "any";
+      input.min = valve ? "0" : "0.25";
+      if (!valve) input.max = "10";
+      input.required = true;
+      input.value = valve ? valve.pull_off : calibration.backoff_mm;
+      const save = document.createElement("button");
+      save.type = "submit";
+      save.textContent = "Сохранить отход";
+      label.append(input);
+      form.append(label, save);
+      offsets.append(form);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (busy) return;
+        busy = true;
+        save.disabled = true;
+        const status = document.getElementById("instrument-offset-status");
+        const distance = input.valueAsNumber;
+        try {
+          await request(`/api/session/home-offset/${axis.marlin_axis}`, {
+            method: "PUT", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({distance}),
+          });
+          status.textContent = `${axis.marlin_axis}: отход сохранён (${distance})`;
+        } catch (error) { status.textContent = error.message; }
+        finally { busy = false; await refresh(); }
+      });
+    }
     await refresh();
   } catch (error) {
     message.textContent = `Не удалось прочитать настройки: ${error.message}`;

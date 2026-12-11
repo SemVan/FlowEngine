@@ -280,11 +280,14 @@ def test_all_node_home_keeps_positions_excludes_u_and_can_release_all(client):
     assert released.status_code == 200, released.text
     assert not any(released.json()["homed"].values())
     assert all(not ctx.transport.driver_enabled[axis] for axis in "XYABCU")
-    for page in ["/", "/procedures"]:
-        html = client.get(page)
-        assert html.status_code == 200
-        assert 'id="instrument-home-start"' in html.text
-        assert 'id="instrument-release-all"' in html.text
+    controls = client.get("/")
+    procedures = client.get("/procedures")
+    assert controls.status_code == procedures.status_code == 200
+    assert 'id="instrument-home-start"' in controls.text
+    assert 'id="instrument-release-all"' in controls.text
+    assert 'id="procedure-builder"' not in controls.text
+    assert 'id="instrument-home-start"' not in procedures.text
+    assert 'id="procedure-builder"' in procedures.text
 
 
 def test_cancelled_valve_home_allows_release_without_reconnect(client, monkeypatch):

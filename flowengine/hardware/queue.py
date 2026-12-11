@@ -73,8 +73,8 @@ class CommandQueue:
         self.trace_sequence = 0
         self.before_command = None
 
-    def _record(self, direction: str, line: str) -> None:
-        if direction == "TX" and self.before_command:
+    def _record(self, direction: str, line: str, *, invalidate_parking: bool = True) -> None:
+        if direction == "TX" and self.before_command and invalidate_parking:
             self.before_command(line)
         self.trace_sequence += 1
         self.trace.append(
@@ -99,7 +99,9 @@ class CommandQueue:
     def transport_name(self) -> str:
         return self._transport.name
 
-    async def send(self, gcode: str, *, timeout: float | None = None) -> CommandResult:
+    async def send(
+        self, gcode: str, *, timeout: float | None = None, invalidate_parking: bool = True
+    ) -> CommandResult:
         """Send a single G-code line. Returns when `ok` arrives or timeout/error fires."""
         if self._aborted.is_set():
             raise ControllerError("queue is aborted; reset before sending more commands")
@@ -109,7 +111,7 @@ class CommandQueue:
             async with self._send_lock:
                 if self._aborted.is_set():
                     raise ControllerError("queue is faulted; reconnect before sending commands")
-                self._record("TX", gcode)
+                self._record("TX", gcode, invalidate_parking=invalidate_parking)
                 await self._transport.send_line(gcode)
                 return await self._await_ok(gcode, timeout)
         except (ControllerError, TransportClosed, TransportTimeout, TransportProtocolError):
@@ -122,15 +124,22 @@ class CommandQueue:
         finally:
             self._depth -= 1
 
-    async def abort(self) -> None:
+    async def abort(self) -> bool:
         """Out-of-band quickstop: send `M410` immediately and discard the in-flight wait."""
         self._aborted.set()
         try:
-            self._record("TX", "M410 (out-of-band stop request)")
-            await self._transport.send_line("M410")
-        except TransportClosed:
-            # Loss of USB is NOT evidence that physical motion stopped.
-            log.warning("abort attempted while transport closed")
+            self._record("TX", "M410 (out-of-band stop request)", invalidate_parking=False)
+            await asyncio.wait_for(self._transport.send_line("M410"), timeout=1)
+            return True
+        except (TimeoutError, OSError, TransportClosed, TransportProtocolError):
+            log.warning("could not send M410", exc_info=True)
+            return False
+        finally:
+            if self.before_command:
+                try:
+                    self.before_command("M410")
+                except OSError:
+                    log.exception("could not invalidate parking after Stop")
 
     async def request_motor_release(self, axis: str) -> bool:
         """запрашиваем M18 после Stop; успешная отправка ещё не доказывает отключение мотора"""
@@ -144,7 +153,7 @@ class CommandQueue:
             self._abort_releases[axis] = False
             try:
                 self._record("TX", f"M18 {axis} (out-of-band release request; unconfirmed)")
-                await self._transport.send_line(f"M18 {axis}")
+                await asyncio.wait_for(self._transport.send_line(f"M18 {axis}"), timeout=.3)
             except Exception:
                 log.warning("motor %s release could not be sent; power state UNKNOWN", axis, exc_info=True)
             else:
@@ -159,7 +168,7 @@ class CommandQueue:
         if not self._aborted.is_set() or not 1 <= seconds <= 3600:
             raise ControllerError("stepper timeout recovery requires an aborted queue")
         self._record("TX", f"M84 S{seconds} (out-of-band timeout request; unconfirmed)")
-        await self._transport.send_line(f"M84 S{seconds}")
+        await asyncio.wait_for(self._transport.send_line(f"M84 S{seconds}"), timeout=.3)
 
     async def _read_or_abort(self, timeout: float) -> str:
         """прерываем ожидание по Stop; для дальнейшей работы нужна новая связь"""

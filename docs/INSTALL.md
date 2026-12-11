@@ -37,6 +37,36 @@ On Windows, where the shell scripts are not directly available, use:
 python -m flowengine --mock
 ```
 
+### Desktop window
+
+The desktop application opens FlowEngine in its own Qt WebEngine window. Start
+from source with `python -m pip install -e ".[desktop]"`, then run
+`python -m flowengine.desktop`. It opens the simulator by default. Add `--real`
+when you are ready to connect the controller.
+
+The YAML editor and G-code links open separate desktop windows for the same
+FlowEngine session.
+
+Build a portable application directory on the Windows or Linux host where you
+want it to run.
+
+```bash
+python -m pip install -e ".[desktop]" PyInstaller
+python scripts/build_desktop.py
+```
+
+Run `dist/FlowEngine/FlowEngine.exe` on Windows or `./dist/FlowEngine/FlowEngine`
+on Linux. Keep the application directory together. Build on a Linux distribution
+compatible with the intended target and run from a graphical session as your
+regular user. The desktop bundle includes Qt WebEngine and the default profiles,
+procedures, and web assets used by FlowEngine.
+
+The source launcher uses `personal-data` in the checkout. The desktop bundle
+uses the platform's user-data directory for `flowengine`. To use an existing
+profile or isolate a simulator session, pass `--data-dir PATH` or set
+`FLOWENGINE_CONFIG_DIR=PATH`. `--data-dir` takes precedence. Personal data and
+logs are stored in that directory outside the application bundle.
+
 ## 3. USB / serial permissions for real hardware
 
 ### Linux

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from math import inf
+
+from flowengine.errors import FlowEngineError
 from flowengine.hardware.coordinated import timed_pump_moves
+from flowengine.hardware.parallel import plan_parallel
 from flowengine.procedures.loader import lint
 from flowengine.schemas import DeviceMap, Procedure, RuntimeParams
 from flowengine.schemas.procedure import (
@@ -13,6 +17,7 @@ from flowengine.schemas.procedure import (
     MoveMultiForStep,
     MoveMultiStep,
     MoveStep,
+    ParallelStep,
     PumpMultiStep,
     PumpStep,
     ReadSensorsStep,
@@ -22,6 +27,7 @@ from flowengine.schemas.procedure import (
     SeekStep,
     SetParamStep,
     SetValveStep,
+    SetValvesStep,
     ValveCalibrationStep,
     WaitPressureStep,
 )
@@ -36,6 +42,11 @@ def execution_issues(procedure: Procedure, device: DeviceMap, runtime: RuntimePa
         prefix = f"step {index}: "
         if isinstance(step, RequireSetupStep):
             issues.append(prefix + step.message)
+        elif isinstance(step, ParallelStep):
+            try:
+                plan_parallel(device, step, runtime.motion.feedrate_cap)
+            except (FlowEngineError, ValueError) as exc:
+                issues.append(prefix + str(exc))
         elif isinstance(step, ReadSensorsStep):
             names = {s.name for s in device.analog_inputs}
             unknown = set(step.names or []) - names
@@ -53,6 +64,15 @@ def execution_issues(procedure: Procedure, device: DeviceMap, runtime: RuntimePa
                 issues.append(prefix + "valve A/B commissioning required")
             if isinstance(step, HomeValveStep) and valve and valve.direction_toward_home is None:
                 issues.append(prefix + "valve HOME direction is not configured in the profile")
+        elif isinstance(step, SetValvesStep):
+            if not device.shared_valve_endstop.channel:
+                issues.append(prefix + "shared_valve_endstop channel is not configured")
+            configs = [v for v in device.valves if v.name in step.positions]
+            axes = [device.axis(v.axis) for v in configs]
+            if any(not v.calibrated for v in configs):
+                issues.append(prefix + "valve A/B commissioning required")
+            if any(len(a.marlin_axis) != 1 or a.marlin_axis == "E" for a in axes) or len({a.units for a in axes}) > 1:
+                issues.append(prefix + "Для совместного переключения нужны отдельные буквенные оси с одинаковыми единицами")
         elif isinstance(step, RequireReferenceStep):
             if not set(step.axes) <= known:
                 issues.append(prefix + "unknown reference axis")
@@ -173,8 +193,15 @@ def reference_issues(procedure: Procedure, device: DeviceMap, homed: dict[str, b
             required = [step.axis]
         elif isinstance(step, (MoveMultiStep, MoveMultiForStep)):
             required = list(step.axes)
-        elif isinstance(step, SetValveStep):
-            required = [v.axis for v in device.valves if v.name == step.name]
+        elif isinstance(step, ParallelStep):
+            try:
+                required = plan_parallel(device, step, inf).axes
+            except (FlowEngineError, ValueError):
+                # Execution preflight reports invalid movement parameters.
+                continue
+        elif isinstance(step, (SetValveStep, SetValvesStep)):
+            names = [step.name] if isinstance(step, SetValveStep) else step.positions
+            required = [v.axis for v in device.valves if v.name in names]
         elif isinstance(step, (PumpStep, PumpMultiStep)):
             names = [step.name] if isinstance(step, PumpStep) else step.pumps
             required = [p.axis for p in device.pumps if p.name in names]

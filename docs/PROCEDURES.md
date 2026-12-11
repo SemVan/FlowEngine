@@ -1,8 +1,6 @@
 # Procedures DSL
 
-Procedures are YAML files. Shipped examples live in `config/procedures/*.yaml`; procedures saved in the web UI live in the user's FlowEngine config directory and shadow shipped files with the same name. The runner walks `steps` top-to-bottom. There are typed run parameters, but no loops or arbitrary expressions.
-
-> This is by design. Procedures are **audit-readable** because they're flat data. Adding a `for` loop turns this into a half-baked programming language; if you need control flow, write Python.
+Procedures are YAML files. Shipped examples live in `config/procedures/*.yaml`. Procedures saved in the web UI live in the user's FlowEngine config directory and shadow shipped files with the same name. The runner executes `steps` in order after expanding named calls and bounded loops with the supplied parameters.
 
 ## File format
 
@@ -39,8 +37,8 @@ Start in mock mode and open `http://127.0.0.1:8765/procedures`:
 The page supports the commissioning workflow:
 
 1. Open a supplied draft or create a new one.
-2. Add, remove, and reorder common steps with the visual builder.
-3. Use the advanced JSON editor for parameter definitions or less common operations.
+2. Use **Добавить шаг** to append an action. The row menu can insert an action before or after a step. Open a group and use **Добавить внутрь** to fill it. Drag steps to reorder them or use **Выбрать место** from the row menu.
+3. Use **Для разработчика** to open the saved YAML or edit the current procedure as JSON.
 4. Save to validate the complete document.
 5. Enter run parameters and use **Save & preview** to see the resolved steps without controller commands.
 6. Use **Run only this step** to commission one selected step. On real hardware this still requires the global motion interlock, homing where applicable, and an explicit browser confirmation.
@@ -48,7 +46,57 @@ The page supports the commissioning workflow:
 
 The four supplied fluidics procedures are intentionally incomplete examples. Their real device names, signed pump travel, speeds, and valve calibration must be filled during hardware commissioning.
 
+## Inline loops
+
+Create a **Цикл** step and place actions inside it. Select the loop and open **Матрица и график** to change individual values or set a rule in the graph. The matrix and graph edit the same saved parameters.
+
+```yaml
+steps:
+  - op: repeat_inline
+    title: Example series
+    times: 50
+    steps:
+      - op: dwell
+        seconds: 2
+    ramps:
+      1.seconds: {start: 2, increment: 0.1}
+    overrides:
+      '50': {1.seconds: 8}
+```
+
+`1.seconds` points to the first child step and its `seconds` field. Both the child index and repeat number start at 1. A manual override wins over the linear rule for that repeat. Steps without a rule or override use their original values. Preview validates the expanded plan using the same expansion as execution.
+
+A named `repeat` can use the same matrix. It still calls the referenced procedure. The editor records `source_revision` when creating per-repeat values or rules. If the referenced steps or parameter definitions change, preview requires reviewing the settings before execution.
+
+The graph offers individual **Точки**, presets under **Закон**, and editable keys under **Кривая**. Select a repeat on the graph or in the matrix. Curves support linear, smooth and stepped interpolation. Points specify a repeat number and value. Outside the keyed section, the curve holds the nearest endpoint. A manual override still wins on its repeat. The `ramps` entries also accept these shapes:
+
+```yaml
+1.seconds: {kind: law, law: ease_in_out, start: 2, end: 5}
+2.seconds:
+  kind: curve
+  interpolation: smooth
+  points: [{repeat: 1, value: 1}, {repeat: 25, value: 4}, {repeat: 50, value: 2}]
+```
+
+## Parallel movement
+
+Create an **Одновременно** block and drop single-axis actions into it. The row menu can also group an action with the next compatible one. **Дополнительно → Вид шагов** switches between a compact list and a fully expanded tree. Both views edit the same steps.
+
+```yaml
+steps:
+  - op: parallel
+    steps:
+      - {op: move_for, axis: X, direction: 1, feedrate: 120, seconds: 3}
+      - {op: move_for, axis: Y, direction: -1, feedrate: 60, seconds: 7}
+```
+
+The controller starts compatible axes together, then continues with the remaining axes as individual paths end. Feedrates and durations are nominal. The same block accepts valve positions, positional moves and calibrated pump doses. Each block contains either valves with their shared-switch guard or compatible non-valve axes. The preflight reports unsupported combinations before starting.
+
+A loop matrix field such as `1.steps.2.seconds` changes the duration of the second branch in its first step. Existing YAML with the older coordinated operations remains readable and executable.
+
 ## Run parameters
+
+Open **Переменные** from the procedure, or **Переменные цикла** from its settings to see the values used by that loop. A numeric field's **Переменная** button can select an existing variable or create and bind a new one using the current number as its default.
 
 Declare parameters at the top level and reference them as an entire value using `${name}`:
 

@@ -1,17 +1,16 @@
 <section class="panel" id="instrument-home-panel">
   <h2>Рабочая сессия · парковка</h2>
-  <p>После завершённой парковки следующий запуск восстанавливает координаты автоматически, без калибровки и HOME.
-     В конце сессии узлы возвращаются в позиции из конфига, моторы отпускаются.</p>
-  <div class="constructor-actions">
-    <button type="button" id="instrument-session-start" disabled>Начать из парковки</button>
-    <button type="button" class="primary" id="instrument-park-finish" disabled>Припарковать и завершить сессию</button>
-    <a class="primary" href="/config/editor" target="_blank" rel="noopener">Редактор YAML · отдельное окно ↗</a>
-    <a href="/terminal" target="_blank" rel="noopener">G-code · отдельное окно ↗</a>
-  </div>
   <p id="instrument-home-status" role="status" aria-live="polite">Проверяем состояние…</p>
-  <p id="instrument-home-references"></p>
-  <p id="instrument-parking-positions" class="hint"></p>
+  <div class="constructor-actions">
+    <button type="button" class="primary" id="instrument-park-finish" disabled>Припарковать и завершить сессию</button>
+    <button type="button" id="instrument-session-start" hidden disabled>Начать из парковки</button>
+  </div>
   <details><summary>Настройка парковки и восстановление нулей</summary>
+    <p id="instrument-home-references"></p>
+    <p id="instrument-parking-positions" class="hint"></p>
+    <p class="hint">При следующем подключении привязка восстановится из сохранённой парковки.
+      Параметр <code>parking.home_on_start</code> включает HOME и ход кранов и шприцов в стартовые координаты, если при запуске нет сохранённой парковки.
+      Координаты и скорости можно изменить в <a href="/config/editor" target="_blank" rel="noopener">редакторе YAML</a>.</p>
     <button type="button" id="instrument-parking-capture" disabled>Запомнить текущие положения как парковку</button>
     <p class="hint">Один раз выставьте узлы в исходные положения и запомните их либо впишите координаты в конфиг.
       Дальше используйте обычную парковку. Насос U при завершении останавливается вместе с остальными моторами.</p>
@@ -21,10 +20,16 @@
     <p class="hint">HOME нужен при первой настройке и после потери исходного положения. Полный промер X/Y — отдельная редкая операция наладки.
       Сохранённая парковка предполагает, что аппарат не двигали руками после выключения.</p>
   </details>
+  <details id="home-offsets">
+    <summary>Отход после концевика</summary>
+    <p class="hint">Пересчёт в импульсы берётся из настройки шагов на единицу оси.</p>
+    <div class="device-grid" id="instrument-home-offsets"></div>
+    <p id="instrument-offset-status" role="status"></p>
+  </details>
   <details><summary>Токи драйверов</summary>
     <button type="button" id="instrument-read-currents">Прочитать M906 · без движения</button>
     <pre id="instrument-currents">Показания ещё не прочитаны.</pre>
-    <p class="hint">M906 показывает рабочий RMS-ток. Отдельный ток удержания зависит от прошивки.
-      Чтение ничего не меняет; пониженный ток нужно проверить по уверенности хода и нагреву.</p>
+    <p class="hint">Рабочий RMS-ток можно ограничить в профиле оси полями driver_current_max_ma и driver_run_current_ma.
+      Предел применяется при подключении к осям из verified_current_axes. Ток удержания TMC задаётся в прошивке.</p>
   </details>
 </section>

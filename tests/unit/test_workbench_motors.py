@@ -37,10 +37,7 @@ async def motor_api():
     state = StateMachine()
     await state.transition(State.CONNECTED_IDLE)
 
-    async def abort_runner():
-        pass
-
-    runner = SimpleNamespace(status={"running": False}, abort=abort_runner)
+    runner = SimpleNamespace(status={"running": False}, request_abort=lambda: None)
     ctx = AppContext(device, runtime, None, transport, queue, motion, sender,
                      state, EventBus(), runner)
     app = FastAPI()
@@ -84,7 +81,8 @@ async def test_stop_at_motor_ack_boundary_preserves_error_and_lost_references(mo
     assert ctx.state.detail == stop_detail
     assert not any(ctx.motion.homed.values())
     command = "M17 Y" if enabled else "M18 Y"
-    assert ctx.transport.commands == ["M400", "M114", command, "M410"]
+    assert ctx.transport.commands == ["M400", "M114", command, "M410", "M18 X", "M18 Y", "M84 S120"]
+    assert not any(ctx.transport.driver_enabled.values())
 
 
 async def test_motor_completion_requires_moving_state_even_without_stop_epoch(motor_api, monkeypatch):

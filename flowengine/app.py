@@ -152,6 +152,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 raise ControllerError("firmware features missing: " + ", ".join(sorted(missing)))
             if runtime.motion.configure_firmware:
                 await sender.configure()
+            if runtime.motion.enabled or transport.name == "mock":
+                await sender.configure_driver_currents()
             detail = (
                 "connected; motion enabled"
                 if runtime.motion.enabled
@@ -175,27 +177,46 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             runner=runner,
             profile_name=settings.profile,
         )
-        def persist_procedure(status):
+        async def persist_procedure(status):
             from flowengine.commissioning import record
             ctx = app.state.ctx
             if ctx.profile_name == "default":
                 return
-            profile = load_yaml(find_saved("profiles", ctx.profile_name), ConfigurationProfile)
-            record(profile, "procedure_run", str(status["name"]),
-                   "Результат процедуры; физические наблюдения записываются отдельно",
-                   {"status": status, "serial_trace": list(ctx.queue.trace)},
-                   passed=status["error"] is None)
+            name = ctx.profile_name
+            trace = list(ctx.queue.trace)
+
+            def save_result():
+                profile = load_yaml(find_saved("profiles", name), ConfigurationProfile)
+                record(profile, "procedure_run", str(status["name"]),
+                       "Результат процедуры; физические наблюдения записываются отдельно",
+                       {"status": status, "serial_trace": trace},
+                       passed=status["error"] is None)
+
+            await asyncio.to_thread(save_result)
         runner.recorder = persist_procedure
         app.state.reconnect_lock = asyncio.Lock()
-        from flowengine.parking import restore_parking
+        from flowengine.parking import prepare_unparked, restore_parking
+        startup_task = None
         if state.state == State.CONNECTED_IDLE:
-            await restore_parking(app.state.ctx)
+            try:
+                ctx = app.state.ctx
+                restored = await restore_parking(ctx)
+                if (not restored["restored"] and ctx.device_map.parking.home_on_start
+                        and (ctx.runtime.motion.enabled or ctx.transport.name == "mock")):
+                    await state.transition(State.HOMING, detail="Автоподготовка: ищем нули")
+                    startup_task = asyncio.create_task(prepare_unparked(ctx), name="startup-home")
+            except Exception:
+                log.exception("Не удалось восстановить парковку при запуске")
         forwarder = asyncio.create_task(_forward_state_to_ws(state, events, app.state.ctx))
 
         try:
             yield
         finally:
             forwarder.cancel()
+            if startup_task is not None and not startup_task.done():
+                await app.state.ctx.sender.abort(release_all=True)
+                startup_task.cancel()
+                await asyncio.gather(startup_task, return_exceptions=True)
             valve_job = getattr(app.state.ctx.sender.valves, "job", None)
             if valve_job and valve_job.get("task") and not valve_job["task"].done():
                 await app.state.ctx.sender.abort()
@@ -282,6 +303,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     raise ControllerError("firmware features missing: " + ", ".join(sorted(missing)))
                 if runtime.motion.configure_firmware:
                     await new_sender.configure()
+                if runtime.motion.enabled or new_transport.name == "mock":
+                    await new_sender.configure_driver_currents()
 
                 new_runner = ProcedureRunner(new_sender, device_map, ctx.state, ctx.events)
                 ctx.device_map = device_map
@@ -369,6 +392,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     )
                 if ctx.runtime.motion.configure_firmware:
                     await new_sender.configure()
+                if ctx.runtime.motion.enabled or new_transport.name == "mock":
+                    await new_sender.configure_driver_currents()
 
                 new_runner = ProcedureRunner(
                     new_sender, ctx.device_map, ctx.state, ctx.events
@@ -415,7 +440,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             return JSONResponse({"detail": "Во время калибровочного удержания концевики читает только калибровка X/Y"}, status_code=409)
         if (ctx and ctx.sender.manual_session and request.method in {"POST", "PUT", "DELETE"}
                 and not path.startswith("/api/axis-calibration/")
-                and path not in {"/api/stop", "/api/reconnect", "/api/desktop/reconnect", "/api/desktop/apply"}):
+                and path not in {"/api/stop", "/api/procedures/abort", "/api/reconnect", "/api/desktop/reconnect", "/api/desktop/apply"}):
             return JSONResponse({"detail": "Активна калибровка X/Y. Завершите её или переподключитесь"}, status_code=409)
         return await call_next(request)
 

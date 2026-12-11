@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 {% include "partials/instrument_home.html" %}
-{% include "partials/procedure_builder.html" %}
+<p><a href="/procedures">Открыть конструктор процедур →</a></p>
 <details class="service-controls">
 <summary>Ручное управление и диагностика</summary>
 {% include "partials/workbench.html" %}
@@ -67,6 +67,5 @@
 </details>
 {% endblock %}
 {% block scripts %}
-<script type="module" src="/static/js/instrument-home.js?v=2"></script>
-<script type="module" src="/static/js/panels/procedures.js?v=6"></script>
+<script type="module" src="/static/js/instrument-home.js?v=7"></script>
 {% endblock %}

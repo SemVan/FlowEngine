@@ -2,7 +2,7 @@
 
 import { createStore } from "./store.js";
 import { connectWs } from "./ws.js";
-import { api } from "./api.js";
+import { api } from "./api.js?v=2";
 import { mountJog } from "./panels/jog.js";
 import { mountStatusBadge } from "./panels/status.js";
 import { mountLog } from "./panels/log.js";
@@ -36,8 +36,16 @@ if (jogTbody) mountJog(store, jogTbody, document.querySelector(".jog-panel"));
 const abortBtn = document.getElementById("abort-btn");
 abortBtn?.addEventListener("click", async () => {
   abortBtn.disabled = true;
-  try { await api.stop(); }
-  catch (e) { alert("Abort failed: " + e.message); }
+  const status = document.getElementById("stop-status");
+  status.textContent = "Отправляем остановку…";
+  try {
+    const result = await api.stop();
+    status.textContent = result.stop_sent
+      ? "M410 отправлен. Проверьте остановку установки."
+      : "M410 не отправлен. Остановите установку физически.";
+  } catch {
+    status.textContent = "Нет подтверждения отправки. Остановите установку физически.";
+  }
   finally { abortBtn.disabled = false; }
 });
 

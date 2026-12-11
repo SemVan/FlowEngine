@@ -34,7 +34,7 @@ _LEGAL: dict[State, set[State]] = {
         State.ERRORED,
         State.ABORTING,
     },
-    State.HOMING: {State.CONNECTED_IDLE, State.ABORTING, State.ERRORED, State.DISCONNECTED},
+    State.HOMING: {State.CONNECTED_IDLE, State.MOVING, State.ABORTING, State.ERRORED, State.DISCONNECTED},
     State.MOVING: {State.CONNECTED_IDLE, State.ABORTING, State.ERRORED, State.DISCONNECTED},
     State.ABORTING: {State.CONNECTED_IDLE, State.ERRORED, State.DISCONNECTED},
     State.ERRORED: {State.CONNECTED_IDLE, State.DISCONNECTED},

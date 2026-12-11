@@ -6,7 +6,7 @@ import os
 import re
 import tempfile
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TypeVar
 
 import yaml
@@ -38,7 +38,7 @@ def storage_dir(kind: str) -> Path:
 
 def save_yaml(kind: str, name: str, model: BaseModel) -> Path:
     """Atomically replace one validated model without accepting arbitrary paths."""
-    path = storage_dir(kind) / f"{validate_name(name)}.yaml"
+    path = saved_path(kind, name) or storage_dir(kind) / f"{name}.yaml"
     payload = yaml.safe_dump(
         model.model_dump(mode="json", exclude_none=kind != "profiles"),
         allow_unicode=True,
@@ -90,12 +90,44 @@ def load_yaml(path: Path, model: type[T]) -> T:
         raise ConfigError(f"invalid {model.__name__} in {path.name}: {exc}") from exc
 
 
+def config_folder(kind: str, folder: str = "") -> Path:
+    root = storage_dir(kind).resolve()
+    relative = PureWindowsPath(folder)
+    if relative.anchor or ".." in relative.parts or any(
+        re.search(r'[<>:"|?*\x00-\x1f]', part) for part in relative.parts
+    ):
+        raise ConfigError("выберите папку внутри раздела конфигов")
+    path = root.joinpath(*relative.parts).resolve()
+    if not path.is_relative_to(root):
+        raise ConfigError("выберите папку внутри раздела конфигов")
+    return path
+
+
 def list_saved(kind: str) -> list[Path]:
-    return sorted(storage_dir(kind).glob("*.yaml"))
+    root = storage_dir(kind)
+    return sorted(path for path in root.rglob("*.yaml")
+                  if path.is_file() and path.resolve().is_relative_to(root.resolve()))
+
+
+def saved_path(kind: str, name: str) -> Path | None:
+    validate_name(name)
+    root = storage_dir(kind)
+    matches = [path for path in root.rglob(f"{name}.yaml")
+               if path.is_file() and path.resolve().is_relative_to(root.resolve())]
+    if len(matches) > 1:
+        files = ", ".join(path.relative_to(root).as_posix() for path in sorted(matches))
+        raise ConfigError(f"одинаковые имена YAML: {files}")
+    return matches[0] if matches else None
 
 
 def find_saved(kind: str, name: str) -> Path:
-    path = storage_dir(kind) / f"{validate_name(name)}.yaml"
-    if not path.is_file():
+    path = saved_path(kind, name)
+    if path is None:
         raise ConfigError(f"saved {kind[:-1]} {name!r} not found")
     return path
+
+
+def display_file(kind: str, path: Path) -> str:
+    root = storage_dir(kind).absolute()
+    path = path.absolute()
+    return path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name

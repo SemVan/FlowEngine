@@ -22,6 +22,7 @@ from flowengine.hardware.endstop_seek import seek_switch
 from flowengine.hardware.group_seek import find_group_edges, move_group_away
 from flowengine.hardware.homing.base import HomingStrategy
 from flowengine.hardware.motion import MotionModel
+from flowengine.hardware.motion_timing import motion_budget
 from flowengine.hardware.queue import CommandQueue, CommandResult
 from flowengine.hardware.valve_commissioning import ValveCommissioning
 from flowengine.schemas.device import AxisCalibration, DeviceMap
@@ -60,6 +61,7 @@ class GcodeSender:
         self.manual_session: dict[str, Any] | None = None
         self.manual_lock = asyncio.Lock()
         self.reference_epoch = 0
+        self.stop_requested = False
         self._home_cancel = asyncio.Event()
         self._home_active = False
         self.reference_hold_active = False
@@ -106,23 +108,103 @@ class GcodeSender:
                     "восстановите reference через штатный Home/Reference."
                 )
 
+    async def _send_motion_path(self, segments, starts, *, check_shared_endstop=None) -> None:
+        axes = list(starts)
+        guarded = any(self._map.axis(a).axis_calibration is not None for a in axes)
+        continuous = self._q.transport_name != "mock" and bool(segments)
+        budget = 0.0
+        if continuous:
+            settings = await self._q.send("M503", timeout=self._timeouts.diagnostics)
+            override = await self._q.send("M220", timeout=self._timeouts.diagnostics)
+            budget = motion_budget(segments, starts, settings.raw, override.raw)
+        try:
+            for segment in segments:
+                targets = segment["targets"]
+                await self._check_manual_endstops(axes)
+                await self._q.send("G1 " + " ".join(f"{a}{v:.6f}" for a, v in targets.items())
+                                   + f" F{segment['feedrate']:.3f}", timeout=self._timeouts.move)
+                for a, value in targets.items():
+                    self._motion.accept_target(a, value)
+                    self._expected[a] = value
+            if guarded or continuous or check_shared_endstop:
+                deadline = asyncio.get_running_loop().time() + budget
+                while True:
+                    await self._check_manual_endstops(axes)
+                    if check_shared_endstop:
+                        await check_shared_endstop()
+                    if asyncio.get_running_loop().time() >= deadline:
+                        break
+                    await asyncio.sleep(.04)
+                if continuous:
+                    # Count здесь целевые. M410 после расчётного конца даёт фактическую позицию
+                    await self._q.send("M410", timeout=max(3, self._timeouts.diagnostics))
+                    await self.wait_idle()
+        except BaseException:
+            if not self.stop_requested:
+                await self.abort(release_all=True)
+            raise
+
     async def configure(self) -> None:
         """Push baseline config to the controller (steps/unit, absolute mode)."""
         await self._q.send("G90", timeout=self._timeouts.diagnostics)
         for axis in self._map.axes:
             await self._q.send(
                 f"M92 {axis.marlin_axis}{axis.steps_per_unit:.4f}",
-                timeout=self._timeouts.diagnostics,
+                timeout=self._timeouts.diagnostics, invalidate_parking=False,
             )
             await self._q.send(
                 f"M203 {axis.marlin_axis}{axis.feedrate_max / 60:.3f}",
-                timeout=self._timeouts.diagnostics,
+                timeout=self._timeouts.diagnostics, invalidate_parking=False,
             )
             if axis.accel_max is not None:
                 cap = min(axis.accel_max, self._accel_cap or axis.accel_max)
                 await self._q.send(
-                    f"M201 {axis.marlin_axis}{cap:.3f}", timeout=self._timeouts.diagnostics
+                    f"M201 {axis.marlin_axis}{cap:.3f}", timeout=self._timeouts.diagnostics,
+                    invalidate_parking=False,
                 )
+
+    async def configure_driver_currents(self) -> None:
+        requested = {
+            axis.marlin_axis: axis.driver_run_current_ma for axis in self._map.axes
+            if axis.driver_run_current_ma is not None
+        }
+        if not requested:
+            return
+        if self._q.transport_name != "mock":
+            unverified = requested.keys() - set(self._firmware.verified_current_axes)
+            if unverified:
+                raise ControllerError("Не подтверждён M906 для осей " + ", ".join(sorted(unverified)))
+
+        async def read_currents():
+            result = await self.read_diagnostic("M906")
+            values = {
+                axis.upper(): int(value)
+                for line in result.raw
+                for axis, value in re.findall(r"\b([A-Z])\s+driver current:\s*(\d+)", line, re.I)
+            }
+            if requested.keys() <= values.keys():
+                return values
+            settings = await self.read_diagnostic("M503")
+            for line in settings.raw:
+                if match := re.search(r"\bM906\s+(.+)$", line):
+                    values.update({axis: int(value) for axis, value in re.findall(r"([A-Z])(\d+)", match[1])})
+            return values
+
+        current = await read_currents()
+        missing = [axis for axis in requested if current.get(axis, 0) <= 0]
+        if missing:
+            raise ControllerError("M906 не подтвердил ток осей " + ", ".join(missing))
+        targets = {axis: min(value, current[axis]) for axis, value in requested.items()}
+        if all(current[axis] == value for axis, value in targets.items()):
+            return
+        for axis, value in targets.items():
+            if current[axis] != value:
+                await self._q.send(
+                    f"M906 {axis}{value}", timeout=self._timeouts.diagnostics, invalidate_parking=False
+                )
+        verified = await read_currents()
+        if any(verified.get(axis) != value for axis, value in targets.items()):
+            raise ControllerError("M906 не подтвердил применение рабочих токов")
 
     def convert_move(
         self,
@@ -240,13 +322,9 @@ class GcodeSender:
                 )
         await self._check_manual_endstops(list(axes))
         await self._q.send("G90", timeout=self._timeouts.diagnostics)
-        await self._q.send(
-            "G1 " + " ".join(f"{a}{p.target:.4f}" for a, p in plans.items()) + f" F{speed:.3f}",
-            timeout=self._timeouts.move,
-        )
-        for a, p in plans.items():
-            self._motion.accept_target(a, p.target)
-            self._expected[a] = p.target
+        await self._send_motion_path([{"targets": {a: p.target for a, p in plans.items()},
+                                      "feedrate": speed, "nominal_duration_s": 60 * length / speed}],
+                                     {a: positions[a] for a in axes})
         return {
             "nominal_duration_s": 60 * length / speed,
             "feedrate": speed,
@@ -260,7 +338,8 @@ class GcodeSender:
         return {**result, "common_interval": True,
                 "warning": "Насосы работают одним совместным ходом. Время номинальное: разгон и торможение добавляют время; объём и расход в мкл требуют измерения."}
 
-    async def move_independent(self, axes, axis_feedrates, relative=False, *, common_duration_s=None):
+    async def move_independent(self, axes, axis_feedrates, relative=False, *, common_duration_s=None,
+                               settled_positions=None):
         self.valves.reject_axes(list(axes))
         if not axes or set(axes) != set(axis_feedrates):
             raise ValueError("Задайте скорость для каждой выбранной оси")
@@ -279,7 +358,7 @@ class GcodeSender:
             else:
                 self._motion.plan_absolute(axis, float(axes[axis]), speed)
         await self._check_manual_endstops(list(axes))
-        starts = await self.wait_idle()
+        starts = settled_positions if settled_positions is not None else await self.wait_idle()
         starts = {a: starts[a] for a in axes}
         targets = {a: starts[a] + float(v) if relative else float(v) for a, v in axes.items()}
         tolerance = {a: max(.001, .5 / self._map.axis(a).steps_per_unit + .0001) for a in axes}
@@ -287,29 +366,10 @@ class GcodeSender:
             if abs(targets[a] - starts[a]) <= tolerance[a]:
                 starts[a] = targets[a]
         segments, durations = independent_segments(starts, targets, speeds, common_duration_s)
-        deadline = asyncio.get_running_loop().time() + max(durations.values()) + max(5, self._timeouts.move)
         try:
             if segments:
                 await self._q.send("G90", timeout=self._timeouts.diagnostics)
-            for segment in segments:
-                await self._check_manual_endstops(list(axes))
-                await self._q.send("G1 " + " ".join(f"{a}{v:.6f}" for a, v in segment["targets"].items())
-                                   + f" F{segment['feedrate']:.3f}", timeout=self._timeouts.move)
-                for a, value in segment["targets"].items():
-                    self._motion.accept_target(a, value)
-                    self._expected[a] = value
-            while segments:
-                await self._check_manual_endstops(list(axes))
-                report = await self._q.send("M114 R", timeout=self._timeouts.diagnostics)
-                actual = report.position or {}
-                if not targets.keys() <= actual.keys():
-                    raise ControllerError("Плата не сообщила координаты всех насосов")
-                if all(abs(actual[a] - targets[a]) <= tolerance[a] for a in targets):
-                    break
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise ControllerError("Совместный ход насосов не завершился за отведённое время")
-                await asyncio.sleep(.04)
-            await self._check_manual_endstops(list(axes))
+            await self._send_motion_path(segments, starts)
             actual = await self.wait_idle()
         except BaseException:
             await self.abort()
@@ -446,7 +506,8 @@ class GcodeSender:
         homed = self._motion.homed
         return {axis: side for axis, side in self._reference_sides.items() if homed.get(axis)}
 
-    async def abort(self) -> None:
+    async def abort(self, *, release_all: bool = False) -> bool:
+        self.stop_requested = True
         prepared_session = self.reference_hold_active
         release_valve = self.valves.active_service or self.valves.active_valve
         self.reference_epoch += 1
@@ -457,7 +518,7 @@ class GcodeSender:
         self._motion.invalidate()
         self.valves.invalidate()
         try:
-            await self._q.abort()
+            return await self._q.abort()
         finally:
             if release_valve:
                 cfg = self.valves.config(release_valve)
@@ -468,7 +529,7 @@ class GcodeSender:
                 if len(cfg.axis) == 1:
                     written = await self._q.request_motor_release(cfg.axis)
                 st.service_release = "REQUESTED_UNCONFIRMED" if written else "UNKNOWN"
-            if prepared_session:
+            if prepared_session or release_all:
                 for axis in self._map.axes:
                     if len(axis.marlin_axis) == 1:
                         await self._q.request_motor_release(axis.marlin_axis)
@@ -722,12 +783,9 @@ class GcodeSender:
         await self._check_manual_endstops([axis])
         # Never trust the modal state left by another host/session.
         await self._q.send("G90", timeout=self._timeouts.diagnostics)
-        await self._q.send(
-            f"G1 {axis}{p.target:.4f} F{p.feedrate:.2f}",
-            timeout=self._timeouts.move,
-        )
-        self._motion.accept_target(axis, p.target)
-        self._expected[axis] = p.target
+        await self._send_motion_path([{"targets": {axis: p.target}, "feedrate": p.feedrate,
+                                      "nominal_duration_s": 60 * abs(delta) / p.feedrate}],
+                                     {axis: self._motion.positions[axis]})
 
     async def move_to(self, axis: str, target: float, feedrate: float | None = None) -> None:
         valve = self.valves.for_axis(axis)
@@ -740,12 +798,9 @@ class GcodeSender:
         p = self._motion.plan_absolute(axis, target, feedrate)
         await self._check_manual_endstops([axis])
         await self._q.send("G90", timeout=self._timeouts.diagnostics)
-        await self._q.send(
-            f"G1 {axis}{p.target:.4f} F{p.feedrate:.2f}",
-            timeout=self._timeouts.move,
-        )
-        self._motion.accept_target(axis, p.target)
-        self._expected[axis] = p.target
+        await self._send_motion_path([{"targets": {axis: p.target}, "feedrate": p.feedrate,
+                                      "nominal_duration_s": 60 * abs(p.target - self._motion.positions[axis]) / p.feedrate}],
+                                     {axis: self._motion.positions[axis]})
 
     async def _axis_snapshot(self, axis: str) -> tuple[float, bool, int | None]:
         result = await self._q.send("M114", timeout=self._timeouts.diagnostics)
@@ -799,6 +854,7 @@ class GcodeSender:
         verify_baseline_count: int | None = None,
         tolerance_steps: float | None = None,
         update_reference_baseline: bool = True,
+        check_contact_only: bool = False,
     ) -> dict[str, Any]:
         """ищем микрик X/Y; длину хода задаёт тайм-аут, границу показывает сам микрик"""
         cfg = self._map.axis(axis)
@@ -906,6 +962,7 @@ class GcodeSender:
                 diagnostics_timeout=self._timeouts.diagnostics,
                 move_timeout=self._timeouts.move,
                 stop_reason=cancelled,
+                poll_interval_s=.02,
                 on_poll=lambda e, sw: poll_progress("точный подход", e, sw),
             )
             if not precise.reached:
@@ -945,15 +1002,16 @@ class GcodeSender:
                     f"Check {axis}: Δ={delta_steps:+d} шагов · допуск ±{tolerance_steps:g} · "
                     + ("STEP_LOSS" if suspected else "OK"),
                 )
-                if suspected:
-                    # после неудачной проверки отходим от микрика, но reference не восстанавливаем
+                if suspected or check_contact_only:
+                    # отходим и оставляем прежнюю систему координат для сравнения краёв
                     await fixed_move(away, cal.backoff_mm, latch)
                     _, final_pressed, _ = await self._axis_snapshot(axis)
                     if final_pressed:
                         raise ControllerError(f"{axis}: концевик остался нажат после проверки шагов")
                     self._motion.invalidate([axis])
-                    self._reference_counts.pop(axis, None)
-                    self._reference_sides.pop(axis, None)
+                    if suspected:
+                        self._reference_counts.pop(axis, None)
+                        self._reference_sides.pop(axis, None)
                     return {
                         "axis": axis,
                         "home_side": cal.home_side,
@@ -1091,14 +1149,24 @@ class GcodeSender:
             len(set(simultaneous) & set(group.axes)) > 1 for group in self._map.endstop_inputs
         ):
             raise ValueError("Совместный HOME требует раздельные входы X/Y")
+        release = {}
         if simultaneous:
             switches = await self.read_endstops()
             for axis in simultaneous:
-                if switches.get(f"{axis.lower()}_min") is True:
-                    raise ValueError(
-                        f"{axis}: общий концевик уже нажат, а его сторона после запуска неизвестна. "
-                        "Сначала освободите его через калибровочный ручной проход, затем повторите Home."
-                    )
+                cfg = self._map.axis(axis)
+                cal = cfg.axis_calibration
+                if switches.get(cal.channel) is not True:
+                    continue
+                # сторона общего входа выводится только из свежей привязки
+                position = self._motion.positions[axis]
+                near = min(cal.backoff_mm, 1.0, cal.travel / 4)
+                if self._motion.homed[axis] and axis in self._reference_counts:
+                    if abs(position - cal.motor_coordinate) <= near:
+                        release[axis] = -cal.motor.approach_direction
+                    elif abs(position - cal.far_coordinate) <= near:
+                        release[axis] = -cal.far.approach_direction
+                if axis not in release:
+                    raise ValueError(f"{axis}: общий концевик уже нажат, сторона нажатия неизвестна")
 
         await self.hold_references()
         self._motion.invalidate(targets)
@@ -1110,6 +1178,19 @@ class GcodeSender:
         self._home_active = True
         details: dict[str, Any] = {}
         try:
+            if release:
+                await self._home_progress(progress, "HOME: автоматический отход от нажатых концевиков")
+                cfgs = {axis: self._map.axis(axis).axis_calibration for axis in release}
+                distances = {axis: min(cal.backoff_mm, cal.travel / 4, 2.0) for axis, cal in cfgs.items()}
+                speeds = {axis: min(cal.latch_feedrate, 120, self._motion.max_feedrate(axis))
+                          for axis, cal in cfgs.items()}
+                await self._q.send("M211 S0", timeout=self._timeouts.diagnostics)
+                try:
+                    await move_group_away(self, list(release), release, distances, speeds,
+                                          cancelled=self._home_cancel.is_set)
+                finally:
+                    if not self._q.faulted:
+                        await self._q.send("M211 S1", timeout=self._timeouts.diagnostics)
             if len(simultaneous) > 1:
                 details.update(await self._home_syringes(simultaneous, progress))
             for axis in targets:
@@ -1157,6 +1238,7 @@ class GcodeSender:
         *,
         tolerance_steps: float,
         progress: Callable[[str], Awaitable[None]] | None = None,
+        both_endstops: bool = False,
     ) -> dict[str, Any]:
         """сравниваем Count при касании HOME; разница бывает из-за люфта, микрика или пропуска шагов"""
         if not axes:
@@ -1188,13 +1270,15 @@ class GcodeSender:
             for axis in axes:
                 if self._home_cancel.is_set():
                     raise StateError("Проверка шагов остановлена оператором")
-                details[axis] = await self._home_parallel_axis(
-                    axis,
-                    progress,
-                    verify_baseline_count=baselines[axis],
-                    tolerance_steps=tolerance_steps,
-                    update_reference_baseline=False,
-                )
+                if both_endstops:
+                    details[axis] = await self._check_both_endstops(
+                        axis, baselines[axis], tolerance_steps, progress
+                    )
+                else:
+                    details[axis] = await self._home_parallel_axis(
+                        axis, progress, verify_baseline_count=baselines[axis],
+                        tolerance_steps=tolerance_steps, update_reference_baseline=False,
+                    )
                 if epoch != self.reference_epoch:
                     self._motion.invalidate(axes)
                     raise ControllerError("Проверка шагов прервана; привязка потеряна")
@@ -1202,6 +1286,32 @@ class GcodeSender:
         finally:
             self._home_active = False
             self._home_cancel.clear()
+
+    async def _check_both_endstops(self, axis, home_count, tolerance, progress):
+        cal = self._map.axis(axis).axis_calibration
+        other_side = "far" if cal.home_side == "motor" else "motor"
+        other = cal.model_copy(update={"home_side": other_side})
+        contacts = {}
+        plan = [(cal, home_count, "home_start"), (other, None, "opposite"),
+                (cal, home_count, "home_return")]
+        for edge, baseline, phase in plan:
+            if self._home_cancel.is_set():
+                raise StateError("Проверка шагов остановлена оператором")
+            if baseline is None:
+                start_count = contacts["home_start"]["measured_count"]
+                direction = edge.home_approach_direction
+                baseline = start_count + direction * round(cal.travel_steps)
+            await self._home_progress(progress, f"{axis}: проверка концевика {edge.home_side}")
+            result = await self._home_parallel_axis(
+                axis, progress, edge, verify_baseline_count=baseline,
+                tolerance_steps=tolerance, update_reference_baseline=False,
+                check_contact_only=phase != "home_return",
+            )
+            check = result["step_check"]
+            contacts[phase] = {**check, "side": edge.home_side}
+            if check["status"] == "STEP_LOSS":
+                break
+        return {**result, "endstops": contacts}
 
     async def wait_idle(self) -> dict[str, float]:
         """Block until queued motion completes, then read settled position."""
@@ -1238,7 +1348,7 @@ class GcodeSender:
 
     async def read_diagnostic(self, command: str) -> CommandResult:
         """Run an allow-listed read-only Marlin diagnostic command."""
-        if command not in {"M114", "M119", "M503", "M122", "M105", "M211"}:
+        if command not in {"M114", "M119", "M503", "M122", "M105", "M211", "M906"}:
             raise ValueError(f"unsafe diagnostic command: {command}")
         result = await self._q.send(command, timeout=self._timeouts.diagnostics)
         if result.position:

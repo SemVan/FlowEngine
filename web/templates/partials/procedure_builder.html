@@ -1,106 +1,178 @@
-<section class="panel procedure-panel" id="procedure-builder">
-  <div class="procedure-heading">
-    <div>
-      <h2>Конструктор процедур</h2>
-      <p class="hint">Сохраните атомарные процедуры, затем собирайте составные действиями «Выполнить другую процедуру» и «Повторить другую процедуру». Шаги выполняются сверху вниз.</p>
-    </div>
-    <div class="constructor-links"><a href="/valves">Настроить положения кранов →</a>
-      <a href="/commissioning">Наладка и измерения →</a>
-      <a href="/commissioning/results">Заполнить результаты наладки →</a></div>
-  </div>
+<section class="panel procedure-panel" id="procedure-builder" aria-labelledby="procedure-heading-title">
+  <header class="procedure-heading">
+    <h2 id="procedure-heading-title">Конструктор процедур</h2>
+  </header>
   <div class="constructor-layout">
-    <aside class="procedure-library">
-      <h3>Сохранённые процедуры</h3>
-      <button id="reload-procs" type="button">Обновить список</button>
-      <ul id="proc-list"></ul>
-      <button id="new-proc" type="button">+ Новая процедура</button>
-    </aside>
+    <dialog id="procedure-confirm" aria-labelledby="confirm-message">
+      <form method="dialog"><p id="confirm-message"></p><div>
+        <button type="submit" value="cancel" autofocus>Отмена</button>
+        <button type="submit" value="accept" class="primary" id="confirm-accept"></button>
+        <button type="button" id="confirm-stop" class="procedure-stop">Стоп</button>
+      </div></form>
+    </dialog>
     <div class="procedure-workspace">
-      <div class="procedure-meta">
-        <label>Название <input id="proc-title" placeholder="Например, Промывка"></label>
-        <label>Имя файла <input id="proc-name" pattern="[A-Za-z0-9_-]+" placeholder="wash"></label>
-        <label class="inline-check"><input id="proc-draft" type="checkbox" checked> Черновик</label>
-      </div>
-      <label class="procedure-description">Описание <input id="proc-description"></label>
-      <div class="constructor-actions">
-        <button id="save-proc" type="button">Сохранить</button>
-        <button id="copy-proc" type="button">Создать копию</button>
-        <button id="preview-proc" type="button">Проверить без движения</button>
-        <button id="run-proc" class="primary" type="button" aria-describedby="proc-launch-hint" disabled>Запустить процедуру</button>
-        <button id="abort-proc" type="button">Остановить процедуру</button>
-      </div>
-      <p id="proc-launch-hint" class="hint" role="status" aria-live="polite">Загружаем выбранную процедуру…</p>
-      <p class="hint">«Проверить и запустить» проверяет черновик и снимает эту отметку при подтверждении запуска.
-        Если не хватает HOME или настройки, причина появится ниже. Отдельные шаги можно проверять кнопками в списке.</p>
-      <p id="proc-status" class="phase-tag" aria-live="polite">Нет запущенной процедуры</p>
-      <h3>Порядок действий</h3>
-      <ol id="proc-steps" class="procedure-steps"></ol>
-      <fieldset class="step-builder">
-        <legend id="step-builder-title">Добавить шаг</legend>
-        <div class="step-fields">
-          <label>Название шага <input id="step-title" placeholder="Необязательно"></label>
-          <label>Действие
-            <select id="step-op">
-              <option value="set_valve">Положение крана</option>
-              <option value="home_valve">Найти ноль крана</option>
-              <option value="home">Найти ноль осей</option>
-              <option value="require_reference">Проверить наличие нулей</option>
-              <option value="move">Переместить одну ось</option>
-              <option value="move_for">Движение по времени</option>
-              <option value="move_multi">Совместное перемещение осей</option>
-              <option value="move_multi_for">Насосы вместе: скорости и время</option>
-              <option value="pump">Подать объём насосом</option>
-              <option value="pump_multi">Насосы вместе: объём и расход каждого</option>
-              <option value="dwell">Пауза</option>
-              <option value="call">Выполнить другую процедуру</option>
-              <option value="repeat">Повторить другую процедуру</option>
-              <option value="motors">Удержание / завершить сеанс (сброс нулей)</option>
-              <option value="read_sensors">Прочитать датчики</option>
-              <option value="log">Сообщение в журнал</option>
-              <option value="checkpoint">Отметка этапа</option>
-              <option value="require_setup">Требуется настройка</option>
-              <option value="seek">Сервис: поиск проверенного входа</option>
-              <option value="test_reference">Сервис: проверка возврата</option>
-            </select>
-          </label>
-        </div>
-        <div id="step-fields" class="step-fields"></div>
-        <button id="add-step" type="button">Добавить шаг</button>
-        <button id="cancel-step-edit" type="button" hidden>Отменить изменение</button>
-      </fieldset>
-      <details id="run-parameters" open>
-        <summary>Параметры запуска</summary>
-        <p class="hint">Поля подставляются вместо ссылок вроде <code>${travel}</code> в шагах.</p>
-        <div id="proc-parameter-fields" class="parameter-fields"></div>
-        <datalist id="numeric-parameters"></datalist>
-        <button id="save-run-defaults" type="button">Сохранить параметры как значения по умолчанию</button>
-        <details>
-          <summary>Добавить или изменить параметр</summary>
-          <p class="hint">Например: имя speed, значение 120. В поле скорости шага выберите или введите ${speed}.</p>
-          <div class="parameter-fields">
-            <label>Имя параметра <input id="parameter-name" placeholder="speed" pattern="[A-Za-z_][A-Za-z0-9_]*"></label>
-            <label>Подпись и единицы <input id="parameter-description" placeholder="Скорость X, мм/мин"></label>
-            <label>Тип <select id="parameter-type"><option value="number">Число</option><option value="integer">Целое число</option><option value="string">Текст</option><option value="boolean">Да / нет</option></select></label>
-            <label>Значение по умолчанию <input id="parameter-default" placeholder="120"></label>
-            <label>Минимум (необязательно) <input id="parameter-min" type="number" step="any"></label>
-            <label>Максимум (необязательно) <input id="parameter-max" type="number" step="any"></label>
+      <header class="procedure-workspace-head">
+        <button id="new-proc" type="button">+ Новая процедура</button>
+        <button type="button" popovertarget="procedure-library-window">Открыть</button>
+          <div class="workspace-popup" id="procedure-library-window" popover="auto" role="dialog" aria-label="Открыть процедуру">
+            <header><strong>Открыть процедуру</strong><button type="button" popovertarget="procedure-library-window" popovertargetaction="hide" aria-label="Закрыть">×</button></header>
+            <ul id="proc-list"></ul>
+            <button id="reload-procs" type="button">Обновить список</button>
           </div>
-          <button id="add-parameter" type="button">Добавить / обновить параметр</button>
-        </details>
-        <details>
-          <summary>Значения в JSON</summary>
-          <textarea id="proc-parameters" class="json-editor compact" spellcheck="false">{}</textarea>
-        </details>
-      </details>
+        <label class="procedure-title"><span class="procedure-label-hidden">Название процедуры</span><input id="proc-title" placeholder="Название процедуры"></label>
+        <div class="constructor-actions procedure-run-actions">
+          <button id="save-proc" type="button">Сохранить</button>
+          <button id="preview-proc" type="button" title="Проверить без движения">Проверить</button>
+          <button id="run-proc" class="primary" type="button" aria-describedby="proc-launch-hint" disabled>Запустить процедуру</button>
+          <button id="abort-proc" class="procedure-stop" type="button" aria-label="Остановить процедуру">Стоп</button>
+        </div>
+        <button type="button" popovertarget="procedure-options-window" aria-label="Настройки процедуры" title="Настройки процедуры">⋯</button>
+      </header>
+      <div class="procedure-run-status">
+        <p id="proc-status" class="phase-tag" aria-live="polite">Нет запущенной процедуры</p>
+        <p id="proc-launch-hint" class="hint" role="status" aria-live="polite">Загружаем выбранную процедуру…</p>
+        <p id="proc-action-status" role="status" aria-live="polite"></p>
+      </div>
       <div id="proc-feedback" class="procedure-feedback" aria-live="polite"></div>
-      <details class="advanced-editor">
-        <summary>Для разработчика: JSON и экспорт</summary>
-        <p class="hint">Здесь можно определить параметры и изменить полный текст процедуры.</p>
-        <textarea id="proc-detail" class="json-editor" spellcheck="false"></textarea>
-        <button id="apply-json" type="button">Применить JSON</button>
-        <button id="export-proc" type="button">Скачать JSON</button>
-        <pre id="proc-result"></pre>
-      </details>
+      <section id="step-tree" class="procedure-tree" aria-labelledby="step-tree-title">
+        <header class="procedure-tree-heading">
+          <h3 id="step-tree-title">Шаги процедуры</h3>
+          <select id="procedure-layout-mode" aria-label="Вид конструктора">
+            <option value="canvas">Полотно</option><option value="tree">Дерево</option><option value="compact">Список</option>
+          </select>
+          <div class="procedure-tree-actions">
+            <button id="open-procedure-variables" type="button" aria-controls="procedure-variables-panel" aria-expanded="false">Переменные</button>
+            <button id="create-parallel-block" type="button" aria-controls="step-editor">+ Одновременно</button>
+            <button id="create-step" class="procedure-create" type="button" aria-controls="step-editor" aria-expanded="false">+ Добавить шаг</button>
+          </div>
+        </header>
+        <section id="step-staging" class="procedure-staging" aria-label="Шаги для размещения" hidden>
+          <h4>Заготовки</h4>
+          <ol id="draft-steps"></ol>
+        </section>
+        <div class="procedure-placement-feedback">
+          <p id="step-placement-status" role="status" aria-live="polite"></p>
+          <button id="undo-step-placement" type="button" hidden>Отменить перемещение</button>
+        </div>
+        <div class="procedure-step-workspace">
+          <div id="board-column">
+            <div id="board-tools" hidden>
+              <button type="button" id="board-out" aria-label="Уменьшить масштаб">−</button>
+              <output id="board-scale">100%</output>
+              <button type="button" id="board-in" aria-label="Увеличить масштаб">+</button>
+              <button type="button" id="board-home" title="Показать всю процедуру (Home)">Вместить всё</button>
+              <button type="button" id="board-arrange">Упорядочить</button>
+            </div>
+            <div id="board-view" aria-label="Полотно процедуры" title="Средняя кнопка или пробел + перетаскивание — обзор. Колесо — масштаб."><div id="board-space">
+              <svg id="board-links" aria-hidden="true" style="display:none"></svg>
+              <ol id="proc-steps" class="procedure-steps"></ol>
+            </div></div>
+          </div>
+        </div>
+        <div id="step-window" popover="manual" role="dialog" aria-labelledby="step-builder-title">
+          <fieldset id="step-editor" class="step-builder" hidden>
+            <legend id="step-builder-title">Добавить шаг</legend>
+            <p id="step-insertion-context" hidden></p>
+            <div id="step-cycle-actions" hidden></div>
+            <div class="step-fields" id="step-operation">
+              <label id="step-op-field">Действие
+                <select id="step-op">
+                  <option value="" disabled selected>Выберите действие</option>
+                  <optgroup label="Краны">
+                    <option value="set_valve">Положение крана</option>
+                  </optgroup>
+                  <optgroup label="Насосы и движение">
+                    <option value="move">Переместить одну ось</option>
+                    <option value="move_for">Движение по времени</option>
+                    <option value="pump">Подать объём насосом</option>
+                  </optgroup>
+                  <optgroup label="Ход процедуры">
+                    <option value="parallel">Одновременно</option>
+                    <option value="dwell">Пауза</option>
+                    <option value="call">Выполнить другую процедуру</option>
+                    <option value="repeat_inline">Цикл</option>
+                    <option value="repeat">Повторить другую процедуру</option>
+                    <option value="read_sensors">Прочитать датчики</option>
+                    <option value="log">Сообщение в журнал</option>
+                    <option value="checkpoint">Отметка этапа</option>
+                  </optgroup>
+                  <optgroup label="Наладка">
+                    <option value="home_valve">Найти ноль крана</option>
+                    <option value="home">Найти ноль осей</option>
+                    <option value="require_reference">Проверить наличие нулей</option>
+                    <option value="motors">Удержание / завершить сеанс (сброс нулей)</option>
+                    <option value="require_setup">Требуется настройка</option>
+                    <option value="seek">Поиск проверенного входа</option>
+                    <option value="test_reference">Проверка возврата</option>
+                  </optgroup>
+                </select>
+              </label>
+            </div>
+            <div id="step-fields" class="step-fields"></div>
+            <div class="procedure-editor-actions">
+              <button id="add-step" class="procedure-create" type="button">Добавить</button>
+              <button id="cancel-step-edit" type="button" hidden>Отмена</button>
+            </div>
+            <details id="step-editor-advanced">
+              <summary>Дополнительно</summary>
+              <div class="step-fields">
+                <label id="step-title-field">Название шага <input id="step-title" placeholder="Необязательно"></label>
+              </div>
+              <button id="stage-step" type="button">Подготовить для перетаскивания</button>
+            </details>
+          </fieldset>
+          <section id="loop-matrix" aria-label="Параметры повторов" hidden></section>
+        </div>
+      </section>
+      <section id="procedure-variables-panel" aria-labelledby="procedure-variables-title" hidden>
+        <header class="procedure-tree-heading">
+          <h3 id="procedure-variables-title">Переменные процедуры</h3>
+          <button id="close-procedure-variables" type="button">К шагам</button>
+        </header>
+        <details id="run-parameters" open>
+          <summary>Значения запуска</summary>
+          <div id="proc-parameter-fields" class="parameter-fields"></div>
+          <datalist id="numeric-parameters"></datalist>
+          <button id="save-run-defaults" type="button">Сохранить значения по умолчанию</button>
+          <details id="variable-definition">
+            <summary>Добавить или изменить переменную</summary>
+            <div class="parameter-fields">
+              <label>Имя <input id="parameter-name" placeholder="speed" pattern="[A-Za-z_][A-Za-z0-9_]*"></label>
+              <label>Подпись и единицы <input id="parameter-description" placeholder="Скорость X, мм/мин"></label>
+              <label>Тип <select id="parameter-type"><option value="number">Число</option><option value="integer">Целое число</option><option value="string">Текст</option><option value="boolean">Да / нет</option></select></label>
+              <label>Значение по умолчанию <input id="parameter-default" placeholder="120"></label>
+              <label>Минимум (необязательно) <input id="parameter-min" type="number" step="any"></label>
+              <label>Максимум (необязательно) <input id="parameter-max" type="number" step="any"></label>
+            </div>
+            <button id="add-parameter" type="button">Добавить / обновить</button>
+          </details>
+          <details>
+            <summary>Значения в JSON</summary>
+            <textarea id="proc-parameters" class="json-editor compact" spellcheck="false">{}</textarea>
+          </details>
+        </details>
+      </section>
+      <div id="procedure-options-window" class="workspace-popup" popover="auto" role="dialog" aria-label="Настройки процедуры">
+        <header><strong>Настройки процедуры</strong><button type="button" popovertarget="procedure-options-window" popovertargetaction="hide" aria-label="Закрыть">×</button></header>
+        <details class="procedure-settings">
+          <summary>Свойства процедуры</summary>
+          <div class="procedure-meta">
+            <label>Имя файла <input id="proc-name" pattern="[A-Za-z0-9_-]+" placeholder="wash"></label>
+            <label class="procedure-description">Описание <input id="proc-description"></label>
+            <label class="inline-check"><input id="proc-draft" type="checkbox" checked> Черновик</label>
+          </div>
+          <label class="inline-check"><input id="proc-park-after" type="checkbox"> После завершения припарковать узлы и отпустить моторы</label>
+          <button id="copy-proc" type="button">Создать копию</button>
+        </details>
+        <details class="advanced-editor">
+          <summary>Для разработчика · JSON и экспорт</summary>
+          <p><a id="open-proc-yaml" target="_blank" rel="noopener" hidden>Открыть YAML сохранённой процедуры ↗</a></p>
+          <textarea id="proc-detail" class="json-editor" spellcheck="false"></textarea>
+          <button id="apply-json" type="button">Применить JSON</button>
+          <button id="export-proc" type="button">Скачать JSON</button>
+          <pre id="proc-result"></pre>
+        </details>
+      </div>
     </div>
   </div>
 </section>

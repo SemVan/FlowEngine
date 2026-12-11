@@ -95,7 +95,8 @@ async def test_conversion_and_pump():
     await sender.pump("pump", 50, 25)
     await sender.wait_idle()
     assert motion.positions["X"] == 2
-    assert any(c == "G1 X2.0000 F1.00" for c in transport.commands)
+    moves = [{t[0]: float(t[1:]) for t in c.split()[1:]} for c in transport.commands if c.startswith("G1 ")]
+    assert {"X": 2.0, "F": 1.0} in moves
     with pytest.raises(ValueError, match="exceeds"):
         await sender.pump("pump", 1, 999999)
 
@@ -118,7 +119,9 @@ async def test_coordinated_single_g1_and_limits():
     await sender.wait_idle()
     assert motion.positions["X"] == 1 and motion.positions["Y"] == 2
     assert len([c for c in transport.commands if c.startswith("G1 ")]) == 1
-    assert "X1.0000 Y2.0000" in transport.commands[1]
+    move = next(c for c in transport.commands if c.startswith("G1 "))
+    values = {t[0]: float(t[1:]) for t in move.split()[1:]}
+    assert values["X"] == 1.0 and values["Y"] == 2.0
     before = len(transport.commands)
     with pytest.raises(ValueError, match="limit"):
         await sender.move_multi({"X": 20, "Y": 20}, duration_s=0.001)

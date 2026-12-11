@@ -99,6 +99,22 @@ class AxisCalibration(BaseModel):
         return contact.approach_direction
 
 
+class CalibrationCoefficient(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    value: float | None = None
+    unit: str = Field(default="1", min_length=1)
+    status: Literal["unset", "estimated", "measured"] = "unset"
+    source: str = ""
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def check_value(self) -> CalibrationCoefficient:
+        if (self.value is None) != (self.status == "unset"):
+            raise ValueError("set a value for an estimated or measured coefficient; leave unset values empty")
+        return self
+
+
 class AxisConfig(BaseModel):
     """ось контроллера; сторону общего концевика определяем по направлению"""
 
@@ -123,7 +139,9 @@ class AxisConfig(BaseModel):
     endstop_inverted: bool = False
     notes: str = ""
     driver_current_max_ma: int | None = Field(default=None, gt=0)
+    driver_run_current_ma: int | None = Field(default=None, gt=0)
     axis_calibration: AxisCalibration | None = None
+    coefficients: dict[str, CalibrationCoefficient] = Field(default_factory=dict)
 
     @property
     def mechanical_travel(self) -> float:
@@ -135,6 +153,11 @@ class AxisConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_caps(self) -> AxisConfig:
+        if self.driver_run_current_ma is not None and (
+            len(self.marlin_axis) != 1 or self.driver_current_max_ma is None
+            or self.driver_run_current_ma > self.driver_current_max_ma
+        ):
+            raise ValueError("driver run current requires a single-letter axis and a matching current limit")
         if self.axis_calibration is not None:
             if self.marlin_axis not in {"X", "Y"} or self.kind != DeviceKind.SYRINGE_PUMP or self.units != "mm":
                 raise ValueError("axis calibration supports syringe axes X/Y in mm")
@@ -180,6 +203,8 @@ class ValveConfig(BaseModel):
                                         description="None: search phases wait for the switch change or STOP")
     calibrated: bool = False
 
+    coefficients: dict[str, CalibrationCoefficient] = Field(default_factory=dict)
+
     def position_slot(self, name: str) -> Literal["A", "B"]:
         slot = name.upper() if name.upper() in {"A", "B"} else self.position_names.get(name)
         if slot not in {"A", "B"}:
@@ -217,6 +242,7 @@ class PumpConfig(BaseModel):
     calibrated: bool = False
     calibration_notes: str = ""
     allowed_routes: dict[Literal["aspirate", "dispense"], dict[str, list[str]]] = Field(default_factory=dict)
+    coefficients: dict[str, CalibrationCoefficient] = Field(default_factory=dict)
 
 
 class EndstopInput(BaseModel):
@@ -258,6 +284,7 @@ class AutosamplerConfig(BaseModel):
 class ParkingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
+    home_on_start: bool = False
     positions: dict[str, float] = Field(default_factory=dict)
     feedrates: dict[str, float] = Field(default_factory=dict)
 
@@ -339,6 +366,20 @@ class DeviceMap(BaseModel):
                     direction = valve.direction_toward_home or (-1 if cfg.home_direction == "min" else 1)
                     if target * direction >= 0:
                         raise ValueError(f"{axis}: parking must be away from the valve endstop")
+        if parking.home_on_start:
+            if not parking.positions:
+                raise ValueError("parking.home_on_start requires configured parking positions")
+            if self.valves and (not self.shared_valve_endstop.channel or any(
+                not v.calibrated or v.direction_toward_home is None for v in self.valves
+            )):
+                raise ValueError("automatic startup requires calibrated valve positions, directions and the shared input")
+            valve_axes = {v.axis for v in self.valves}
+            if set(parking.positions) - valve_axes - {"X", "Y"}:
+                raise ValueError("automatic startup supports calibrated X/Y and valves")
+            for axis in set(parking.positions) & {"X", "Y"}:
+                cfg = self.axis(axis)
+                if cfg.axis_calibration is None or not cfg.endstop_channels_shared:
+                    raise ValueError(f"{axis}: automatic startup requires a calibrated syringe")
         if not set(parking.feedrates) <= set(parking.positions):
             raise ValueError("parking.feedrates must name configured parking axes")
         for axis, speed in parking.feedrates.items():

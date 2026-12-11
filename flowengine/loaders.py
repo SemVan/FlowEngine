@@ -8,7 +8,8 @@ from typing import TypeVar
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from flowengine.config import REPO_CONFIG_DIR, resolve_config_file, user_overlay_dir
+from flowengine.config import REPO_CONFIG_DIR, resolve_config_file
+from flowengine.config_store import list_saved
 from flowengine.errors import ConfigError
 from flowengine.schemas import DeviceMap, ModesConfig, Procedure, RuntimeParams
 
@@ -42,16 +43,10 @@ def load_modes() -> ModesConfig:
 
 def list_procedures() -> list[Path]:
     """Return every .yaml under repo config/procedures plus user overlay procedures."""
-    out: list[Path] = []
-    seen: set[str] = set()
-    # User files shadow shipped procedures with the same filename.
-    for base in (user_overlay_dir() / "procedures", REPO_CONFIG_DIR / "procedures"):
-        if base.is_dir():
-            for p in sorted(base.glob("*.yaml")):
-                if p.name not in seen:
-                    out.append(p)
-                    seen.add(p.name)
-    return out
+    user_files = list_saved("procedures")
+    seen = {path.name for path in user_files}
+    shipped = sorted((REPO_CONFIG_DIR / "procedures").glob("*.yaml"))
+    return user_files + [path for path in shipped if path.name not in seen]
 
 
 def load_procedure(path: Path) -> Procedure:

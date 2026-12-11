@@ -19,7 +19,7 @@ function errorMessage(body, fallback) {
   return fallback;
 }
 
-async function request(path, opts = {}) {
+export async function request(path, opts = {}) {
   const { headers = {}, ...requestOptions } = opts;
   const res = await fetch(path, {
     ...requestOptions,
@@ -29,7 +29,8 @@ async function request(path, opts = {}) {
   let body;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
   if (!res.ok) {
-    const err = new Error(errorMessage(body, res.statusText));
+    const fallback = `HTTP ${res.status}${res.statusText ? ` · ${res.statusText}` : ""}`;
+    const err = new Error(errorMessage(body, fallback));
     err.status = res.status;
     err.body = body;
     throw err;
@@ -93,16 +94,16 @@ export const api = {
     return request(`/api/home/status?job_id=${encodeURIComponent(jobId)}`);
   },
   homeCancel() { return request("/api/home/cancel", { method: "POST" }); },
-  stepCheckStart(axes, toleranceSteps) {
+  stepCheckStart(axes, toleranceSteps, bothEndstops = true) {
     return request("/api/stepskip/start", {
-      method: "POST", body: JSON.stringify({ axes, tolerance_steps: toleranceSteps }),
+      method: "POST", body: JSON.stringify({ axes, tolerance_steps: toleranceSteps, both_endstops: bothEndstops }),
     });
   },
   stepCheckStatus(jobId) {
     return request(`/api/stepskip/status?job_id=${encodeURIComponent(jobId)}`);
   },
   stepCheckCancel() { return request("/api/stepskip/cancel", { method: "POST" }); },
-  stop() { return request("/api/stop", { method: "POST" }); },
+  stop() { return request("/api/stop", { method: "POST", signal: AbortSignal.timeout(4500) }); },
   valves() { return request("/api/valves"); },
   valveEndstop(channel) { return request(`/api/valves/endstop/${encodeURIComponent(channel)}`); },
   valveServiceJog(body) {
@@ -118,13 +119,13 @@ export const api = {
       method: "PUT", body: JSON.stringify(procedure),
     });
   },
-  runProcedure(name, parameters = {}) {
-    return request(`/api/procedures/${encodeURIComponent(name)}/run`, {
+  runProcedure(name, parameters = {}, parkAfter = false) {
+    return request(`/api/procedures/${encodeURIComponent(name)}/run?park_after=${parkAfter}`, {
       method: "POST", body: JSON.stringify(parameters),
     });
   },
-  previewProcedure(name, parameters = {}) {
-    return request(`/api/procedures/${encodeURIComponent(name)}/preview`, {
+  previewProcedure(name, parameters = {}, parkAfter = false) {
+    return request(`/api/procedures/${encodeURIComponent(name)}/preview?park_after=${parkAfter}`, {
       method: "POST", body: JSON.stringify(parameters),
     });
   },
@@ -136,5 +137,5 @@ export const api = {
     });
   },
   procedureStatus() { return request("/api/procedures/status"); },
-  abortProcedure() { return request("/api/procedures/abort", { method: "POST" }); },
+  abortProcedure() { return request("/api/procedures/abort", { method: "POST", signal: AbortSignal.timeout(4500) }); },
 };

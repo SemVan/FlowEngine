@@ -10,10 +10,11 @@ const specs = {
     ["units", "Единицы", "choice:mm,deg"], ["home_direction", "Направление home", "choice:min,max"],
     ["steps_per_unit", "Шагов на единицу", "number"], ["travel", "Ход (для X/Y измеряется по концевикам)", "optional"],
     ["feedrate_default", "Скорость, ед/мин", "number"], ["feedrate_max", "Макс. скорость", "number"],
-    ["accel_max", "Макс. ускорение", "optional"], ["driver_current_max_ma", "Макс. ток RMS, мА", "optional"]],
+    ["accel_max", "Макс. ускорение", "optional"], ["driver_current_max_ma", "Допустимый ток RMS, мА", "optional"],
+    ["driver_run_current_ma", "Предел рабочего тока RMS при подключении, мА", "optional"]],
   pumps: [["name", "Насос", "text"], ["axis", "Ось", "text"],
     ["kind", "Тип насоса", "choice:syringe,peristaltic"],
-    ["volume_per_unit_ul", "мкл на единицу", "number"], ["dispense_direction", "Направление подачи ±1", "number"],
+    ["volume_per_unit_ul", "Объём на единицу оси, мкл/ед. (для пересчёта: расход = эта величина × скорость оси)", "number"], ["dispense_direction", "Направление подачи ±1", "number"],
     ["calibrated", "Калибровка подтверждена", "checkbox"], ["calibration_notes", "Заметки", "text"]],
   valves: [["name", "Клапан", "text"], ["axis", "Ось", "text"], ["position_a", "Позиция A", "number"],
     ["position_b", "Позиция B", "number"], ["home_position", "Исходная позиция", "choice:A,B"]],
@@ -22,6 +23,42 @@ const specs = {
     ["quantity", "Тип", "choice:temperature,analog"], ["units", "Единицы (°C / отсчёты / В)", "text"], ["scale", "Множитель", "number"],
     ["offset", "Смещение", "number"], ["poll_hz", "Желаемая частота монитора, Гц (до 10)", "number"], ["notes", "Примечание", "text"]],
 };
+
+const coefficientLabels = {
+  axes: {load_factor: "Нагрузка", speed_factor: "Скорость", acceleration_factor: "Ускорение", backlash: "Люфт"},
+  pumps: {flow_factor: "Расход", volume_factor: "Объём"},
+  valves: {load_factor: "Нагрузка", torque_factor: "Момент"},
+};
+
+function coefficientFields(kind, index, item) {
+  const details = document.createElement("details");
+  const title = document.createElement("summary");
+  title.textContent = "Коэффициенты для измерений";
+  details.append(title);
+  const labels = coefficientLabels[kind];
+  for (const key of new Set([...Object.keys(labels), ...Object.keys(item.coefficients || {})])) {
+    const row = document.createElement("fieldset");
+    row.className = "device-grid";
+    const legend = document.createElement("legend");
+    legend.textContent = labels[key] || key;
+    row.append(legend);
+    const data = item.coefficients?.[key] || {unit: key === "backlash" ? item.units || "mm" : "1"};
+    for (const [name, title, type] of [
+      ["value", "Значение", "optional"], ["unit", "Единица", "text"],
+      ["status", "Статус", "choice:unset,estimated,measured"], ["source", "Источник", "text"],
+      ["notes", "Условия замера", "text"],
+    ]) {
+      const label = document.createElement("label");
+      label.textContent = title;
+      const input = field(data[name], type);
+      Object.assign(input.dataset, {kind, index, coefficient: key, field: name});
+      label.append(input);
+      row.append(label);
+    }
+    details.append(row);
+  }
+  return details;
+}
 
 function field(value, type) {
   if (type.startsWith("choice:")) {
@@ -49,6 +86,7 @@ export function renderHardwareForms() {
   for (const [group, name, title, type] of [
     ['transport','port','Порт (auto или COM…)','text'],
     ['transport','baud','Скорость порта','number'],
+    ['firmware','verified_current_axes','Оси с подтверждённым M906, через запятую','list'],
     ['motion','feedrate_cap','Общий предел скорости','number'],
     ['motion','enabled','Разрешить движения на приборе','checkbox'],
     ['motion','configure_firmware','Применять параметры к прошивке','checkbox'],
@@ -59,6 +97,11 @@ export function renderHardwareForms() {
     label.append(input); runtimeGrid.append(label);
   }
   runtimeSection.append(runtimeGrid); container.append(runtimeSection);
+  const startup = document.createElement('label');
+  const startupSwitch = field(profile.device_map.parking?.home_on_start, 'checkbox');
+  startupSwitch.id = 'config-home-on-start';
+  startup.append(startupSwitch, ' Автоподготовка при запуске без сохранённой парковки');
+  runtimeGrid.append(startup);
   for (const [kind, columns] of Object.entries(specs)) {
     const titles = {axes:'Моторы и оси', pumps:'Насосы', valves:'Клапаны', endstop_inputs:'Концевики', analog_inputs:'Датчики'};
     const section = document.createElement('details');
@@ -83,6 +126,7 @@ export function renderHardwareForms() {
         }
         cell.append(input); grid.append(cell);
       }
+      if (coefficientLabels[kind]) row.append(coefficientFields(kind, index, item));
       const remove = document.createElement('button'); remove.className = 'device-remove';
       remove.type = 'button'; remove.textContent = 'Удалить устройство';
       remove.addEventListener('click', () => { applyHardwareForms(); profile.device_map[kind].splice(index, 1); editor.value = JSON.stringify(profile, null, 2); renderHardwareForms(); container.dispatchEvent(new Event('input', {bubbles:true})); });
@@ -119,17 +163,26 @@ export function applyHardwareForms() {
   const current = JSON.parse(editor.value);
   if (JSON.stringify(current) !== JSON.stringify(profile)) throw new Error("JSON changed: load forms from JSON before applying forms");
   for (const input of container.querySelectorAll('[data-runtime-field]')) {
-    const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
+    const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.dataset.valueType === 'list' ? input.value.split(',').map(axis => axis.trim()).filter(Boolean) : input.value;
     if (typeof value === 'number' && (!input.value.trim() || !Number.isFinite(value))) throw new Error('Введите корректное число');
     profile.runtime[input.dataset.runtimeGroup][input.dataset.runtimeField] = value;
   }
+  profile.device_map.parking ||= {positions: {}, feedrates: {}};
+  profile.device_map.parking.home_on_start = document.getElementById('config-home-on-start').checked;
   for (const input of container.querySelectorAll("[data-field]")) {
     if (input.disabled) continue;
     const type = input.dataset.valueType;
     const value = type === "checkbox" ? input.checked : type === "list" ? input.value.split(",").map(s => s.trim()).filter(Boolean) :
       ["number", "optional"].includes(type) ? (input.value === "" && type === "optional" ? null : Number(input.value)) : input.value;
     if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Numeric values must be finite");
-    profile.device_map[input.dataset.kind][Number(input.dataset.index)][input.dataset.field] = value;
+    const item = profile.device_map[input.dataset.kind][Number(input.dataset.index)];
+    if (input.dataset.coefficient) {
+      item.coefficients ||= {};
+      const coefficient = item.coefficients[input.dataset.coefficient] ||= {};
+      coefficient[input.dataset.field] = value;
+    } else {
+      item[input.dataset.field] = value;
+    }
   }
   editor.value = JSON.stringify(profile, null, 2);
 }

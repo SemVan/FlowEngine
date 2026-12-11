@@ -9,6 +9,7 @@ from typing import cast
 
 from flowengine.errors import ProcedureError
 from flowengine.events import EventBus
+from flowengine.hardware.parallel import run_parallel
 from flowengine.hardware.sender import GcodeSender
 from flowengine.schemas import (
     CheckpointStep,
@@ -20,6 +21,7 @@ from flowengine.schemas import (
     MoveMultiForStep,
     MoveMultiStep,
     MoveStep,
+    ParallelStep,
     Procedure,
     SetParamStep,
     SetValveStep,
@@ -36,6 +38,7 @@ from flowengine.schemas.procedure import (
     RequireReferenceStep,
     RequireSetupStep,
     SeekStep,
+    SetValvesStep,
     ValveCalibrationStep,
 )
 from flowengine.state import State, StateMachine
@@ -56,6 +59,7 @@ class ProcedureRunner:
         self._state = state
         self._events = events
         self._task: asyncio.Task[None] | None = None
+        self._cancel_requested = False
         self._single_step_lock = asyncio.Lock()
         self._name: str | None = None
         self._step = 0
@@ -65,10 +69,10 @@ class ProcedureRunner:
         self.recorder = None
         self._persistence_error: str | None = None
 
-    def _persist(self):
+    async def _persist(self):
         if self.recorder is not None:
             try:
-                self.recorder({**self.status, "running": False})
+                await self.recorder({**self.status, "running": False})
                 self._persistence_error = None
             except Exception as exc:
                 self._persistence_error = str(exc)
@@ -77,7 +81,7 @@ class ProcedureRunner:
     @property
     def status(self) -> dict[str, object]:
         return {
-            "running": self._task is not None and not self._task.done(),
+            "running": self._task is not None and not self._task.done() and not self._cancel_requested,
             "name": self._name,
             "step": self._step,
             "step_path": self._step_path,
@@ -86,7 +90,10 @@ class ProcedureRunner:
             "persistence_error": self._persistence_error,
         }
 
-    def start(self, proc: Procedure, step_paths: list[str] | None = None) -> None:
+    def owns_current_task(self) -> bool:
+        return self._task is asyncio.current_task()
+
+    def start(self, proc: Procedure, step_paths: list[str] | None = None, *, park_after=None) -> None:
         self._state.require(State.CONNECTED_IDLE)
         if proc.draft:
             raise ProcedureError(f"procedure {proc.name!r} is a draft")
@@ -96,7 +103,10 @@ class ProcedureRunner:
             raise ProcedureError(f"procedure {self._name!r} is already running")
         self._name, self._step, self._step_path, self._error = proc.name, 0, None, None
         self._results = []
-        self._task = asyncio.create_task(self.run(proc, step_paths), name=f"procedure:{proc.name}")
+        self._cancel_requested = False
+        self._task = asyncio.create_task(
+            self.run(proc, step_paths, park_after=park_after), name=f"procedure:{proc.name}"
+        )
 
     async def run_one(self, procedure_name: str, step_number: int, step: Step) -> None:
         """Run one explicitly selected, already resolved step and wait for it.
@@ -129,6 +139,7 @@ class ProcedureRunner:
             self._state.require(State.CONNECTED_IDLE)
             self._name, self._step, self._error = procedure_name, step_number, None
             self._results = []
+            self._cancel_requested = False
             self._task = asyncio.create_task(
                 self._selected_steps(procedure_name, step_number, steps, step_paths)
             )
@@ -136,7 +147,8 @@ class ProcedureRunner:
                 await self._task
             except asyncio.CancelledError:
                 self._error = "aborted; physical position is unverified"
-                await self._sender.abort()
+                if not self._sender.stop_requested:
+                    await self._sender.abort()
                 await self._state.transition(State.ERRORED, detail=self._error)
                 raise ProcedureError(self._error) from None
             except Exception as exc:
@@ -152,8 +164,8 @@ class ProcedureRunner:
                     )
                 raise
             finally:
+                await self._persist()
                 self._task = None
-                self._persist()
 
     async def _selected_steps(
         self, name: str, number: int, steps: list[Step], paths: list[str]
@@ -172,14 +184,21 @@ class ProcedureRunner:
             )
             await self._execute(step)
 
-    async def abort(self) -> None:
-        if self._task is None or self._task.done():
-            return
-        self._task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._task
+    def request_abort(self):
+        task = self._task
+        if task is not None and not task.done() and not self._cancel_requested:
+            self._cancel_requested = True
+            self._error = "Остановка запрошена. Привязка координат потеряна."
+            task.cancel()
+        return task
 
-    async def run(self, proc: Procedure, step_paths: list[str] | None = None) -> None:
+    async def abort(self) -> None:
+        task = self.request_abort()
+        if task is not None:
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def run(self, proc: Procedure, step_paths: list[str] | None = None, *, park_after=None) -> None:
         self._state.require(State.CONNECTED_IDLE)
         paths = step_paths or [
             f"{proc.name} step {index}" for index in range(1, len(proc.steps) + 1)
@@ -200,9 +219,14 @@ class ProcedureRunner:
                     }
                 )
                 await self._execute(step)
+            if park_after is not None:
+                self._step_path = "Возврат в парковку"
+                result = await park_after()
+                self._results.append({"step_path": self._step_path, "op": "park", "result": result})
         except asyncio.CancelledError:
             self._error = "aborted; reconnect and re-home before further motion"
-            await self._sender.abort()
+            if not self._sender.stop_requested:
+                await self._sender.abort()
             await self._state.transition(State.ERRORED, detail=self._error)
             raise
         except Exception as exc:
@@ -217,7 +241,7 @@ class ProcedureRunner:
         else:
             await self._events.publish({"type": "procedure", "name": proc.name, "done": True})
         finally:
-            self._persist()
+            await self._persist()
 
     async def _execute(self, step: Step) -> None:
         if isinstance(step, RequireSetupStep):
@@ -242,6 +266,11 @@ class ProcedureRunner:
             result = await self._sender.home(targets)
             self._results.append({"step_path": self._step_path, "op": step.op, "result": result})
             await self._state.transition(State.CONNECTED_IDLE, detail="procedure home complete")
+        elif isinstance(step, ParallelStep):
+            await self._state.transition(State.MOVING, detail="Одновременное движение")
+            result = await run_parallel(self._sender, step)
+            self._results.append({"step_path": self._step_path, "op": step.op, "result": result})
+            await self._state.transition(State.CONNECTED_IDLE, detail="Одновременное движение завершено")
         elif isinstance(step, MoveStep):
             await self._state.transition(State.MOVING, detail=f"procedure move {step.axis}")
             value, speed = self._sender.convert_move(
@@ -289,6 +318,11 @@ class ProcedureRunner:
             result = await self._sender.home_valve(step.name)
             self._results.append({"step_path": self._step_path, "op": step.op, "result": result})
             await self._state.transition(State.CONNECTED_IDLE, detail="valve Home complete")
+        elif isinstance(step, SetValvesStep):
+            await self._state.transition(State.MOVING, detail="Совместное переключение кранов")
+            result = await self._sender.valves.set_valves(step.positions)
+            self._results.append({"step_path": self._step_path, "op": step.op, "result": result})
+            await self._state.transition(State.CONNECTED_IDLE, detail="Краны переключены")
         elif isinstance(step, SetValveStep):
             valve = next((item for item in self._map.valves if item.name == step.name), None)
             if valve is None:

@@ -7,17 +7,21 @@ from YAML and lint-checked). Execution endpoints return 501 until Phase 2.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 from flowengine.api.deps import AppContext, get_ctx
-from flowengine.config_store import save_yaml
+from flowengine.api.router_motion import stop
+from flowengine.config_store import display_file, save_yaml
 from flowengine.errors import ConfigError, FlowEngineError
 from flowengine.loaders import list_procedures, load_procedure
 from flowengine.procedures import expand_procedure
+from flowengine.procedures.composer import matrix_source
 from flowengine.procedures.preflight import execution_issues, reference_issues, session_warnings
-from flowengine.schemas import CallStep, Procedure, RepeatStep
+from flowengine.schemas import CallStep, Procedure, RepeatInlineStep, RepeatStep
+from flowengine.schemas.procedure import RequireReferenceStep
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/procedures", tags=["procedures"])
@@ -26,9 +30,11 @@ RunParameters = Annotated[dict[str, float | int | str | bool] | None, Body()]
 
 
 def _find(name: str):
-    for path in list_procedures():
-        if path.stem == name or path.name == name:
-            return path
+    matches = [path for path in list_procedures() if name in {path.stem, path.name}]
+    if len(matches) > 1:
+        raise HTTPException(409, f"Несколько YAML процедуры {name!r}. Оставьте одно имя файла.")
+    if matches:
+        return matches[0]
     raise HTTPException(status_code=404, detail=f"procedure {name!r} not found")
 
 
@@ -36,9 +42,9 @@ def _load_named(name: str) -> Procedure:
     return load_procedure(_find(name))
 
 
-async def _prepare_execution(ctx: AppContext, steps):
+async def _prepare_execution(ctx: AppContext, steps, *, park_after=False):
     # A read-only measurement must not restore parking / touch motor settings.
-    if all(s.op in {"read_sensors", "dwell", "log", "checkpoint", "require_reference"} for s in steps):
+    if not park_after and all(s.op in {"read_sensors", "dwell", "log", "checkpoint", "require_reference"} for s in steps):
         return
     if ctx.transport.name != "mock" and not ctx.runtime.motion.enabled:
         raise ValueError("motion interlock is disabled")
@@ -46,18 +52,41 @@ async def _prepare_execution(ctx: AppContext, steps):
     await restore_parking(ctx)
 
 
+def _parking_issues(procedure, device, homed):
+    targets = device.parking.positions
+    if not targets:
+        return ["Задайте парковочные координаты в разделе «Рабочая сессия»."]
+    valves = [v.axis for v in device.valves if not v.calibrated]
+    if valves:
+        return ["Для парковки сохраните рабочие положения кранов " + ", ".join(valves)]
+    probe = procedure.model_copy(update={
+        "steps": [*procedure.steps, RequireReferenceStep(op="require_reference", axes=list(targets))]
+    })
+    return [
+        issue.replace(f"Шаг {len(probe.steps)}:", "Парковка:", 1)
+        for issue in reference_issues(probe, device, homed)
+        if issue.startswith(f"Шаг {len(probe.steps)}:")
+    ]
+
+
 @router.get("")
 async def list_all():
     out = []
-    for path in list_procedures():
+    paths = list_procedures()
+    counts = Counter(path.stem for path in paths)
+    for path in paths:
+        file = display_file("procedures", path)
+        if counts[path.stem] > 1:
+            out.append({"file": file, "ok": False, "error": "Повторяющееся имя файла"})
+            continue
         try:
             proc = load_procedure(path)
         except ConfigError as e:
-            out.append({"file": path.name, "ok": False, "error": str(e)})
+            out.append({"file": file, "ok": False, "error": str(e)})
             continue
         out.append(
             {
-                "file": path.name,
+                "file": file,
                 "name": proc.name,
                 "title": proc.title,
                 "description": proc.description,
@@ -65,7 +94,7 @@ async def list_all():
                 "draft": proc.draft,
                 "parameters": list(proc.parameters),
                 "parameter_definitions": {k: v.model_dump() for k, v in proc.parameters.items()},
-                "composite": any(isinstance(s, (CallStep, RepeatStep)) for s in proc.steps),
+                "composite": any(isinstance(s, (CallStep, RepeatStep, RepeatInlineStep)) for s in proc.steps),
                 "ok": True,
             }
         )
@@ -85,6 +114,14 @@ async def get_one(name: str):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.get("/{name}/matrix-source")
+async def get_matrix_source(name: str):
+    try:
+        return matrix_source(_load_named(name))
+    except ConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.put("/{name}")
 async def save(name: str, procedure: Procedure):
     if procedure.name != name:
@@ -101,6 +138,7 @@ async def preview(
     name: str,
     ctx: Context,
     parameters: RunParameters = None,
+    park_after: bool = False,
 ):
     """Resolve a saved procedure without sending anything to the controller."""
     try:
@@ -117,6 +155,9 @@ async def preview(
     ready = ctx.motion.homed
     if read_receipt(ctx):
         ready.update(dict.fromkeys(ctx.device_map.parking.positions, True))
+    readiness = reference_issues(expanded.procedure, ctx.device_map, ready)
+    if park_after:
+        readiness += _parking_issues(expanded.procedure, ctx.device_map, ready)
     return {
         "name": name,
         "draft": source.draft,
@@ -125,7 +166,8 @@ async def preview(
         ],
         "step_paths": expanded.step_paths,
         "execution_issues": execution_issues(expanded.procedure, ctx.device_map, ctx.runtime),
-        "readiness_issues": reference_issues(expanded.procedure, ctx.device_map, ready),
+        "readiness_issues": readiness,
+        "park_after": park_after,
         "session_warnings": session_warnings(expanded.procedure),
         "warning": "Static preview sends no commands; positions, firmware settings and wiring still require verification.",
     }
@@ -145,7 +187,7 @@ async def run_step(
         if step_number < 1 or step_number > len(resolved.steps):
             raise ValueError(f"step number must be between 1 and {len(resolved.steps)}")
         step = resolved.steps[step_number - 1]
-        if isinstance(step, (CallStep, RepeatStep)):
+        if isinstance(step, (CallStep, RepeatStep, RepeatInlineStep)):
             selected = Procedure(name=f"{name}_selected", steps=[step])
             expanded = expand_procedure(selected, _load_named, allow_draft=True)
             paths = [
@@ -185,17 +227,23 @@ async def run(
     name: str,
     ctx: Context,
     parameters: RunParameters = None,
+    park_after: bool = False,
 ):
     try:
         source = _load_named(name)
         expanded = expand_procedure(source, _load_named, parameters)
         issues = execution_issues(expanded.procedure, ctx.device_map, ctx.runtime)
         if not issues:
-            await _prepare_execution(ctx, expanded.procedure.steps)
+            await _prepare_execution(ctx, expanded.procedure.steps, park_after=park_after)
         issues += reference_issues(expanded.procedure, ctx.device_map, ctx.motion.homed)
+        if park_after:
+            issues += _parking_issues(expanded.procedure, ctx.device_map, ctx.motion.homed)
         if issues:
             raise ValueError("; ".join(issues))
-        ctx.runner.start(expanded.procedure, expanded.step_paths)
+        from functools import partial
+        from flowengine.parking import park_and_finish
+        callback = partial(park_and_finish, ctx, after_procedure=True) if park_after else None
+        ctx.runner.start(expanded.procedure, expanded.step_paths, park_after=callback)
     except (FlowEngineError, ValueError) as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     return {"ok": True, **ctx.runner.status}
@@ -203,5 +251,4 @@ async def run(
 
 @router.post("/abort")
 async def abort(ctx: Context):
-    await ctx.runner.abort()
-    return {"ok": True, **ctx.runner.status}
+    return {**await stop(ctx), **ctx.runner.status}

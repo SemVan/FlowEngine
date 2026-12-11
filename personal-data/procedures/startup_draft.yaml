@@ -10,6 +10,7 @@ steps:
 - title: Кран промывки — найти ноль
   op: home_valve
   name: wash_valve
+  only_if_needed: false
 - title: Кран промывки → КП-ПРОКАЧКА
   op: require_setup
   message: Найти рабочее положение визуально и сохранить смещение от HOME. Затем заменить
@@ -18,6 +19,7 @@ steps:
 - title: Кран обжимающей жидкости — найти ноль
   op: home_valve
   name: sheath_valve
+  only_if_needed: false
 - title: Кран обжимающей жидкости → КО-ПРОКАЧКА
   op: require_setup
   message: Сохранить визуально выбранное положение относительно HOME и заменить этот
@@ -25,6 +27,7 @@ steps:
 - title: Кран сэмплера — найти ноль
   op: home_valve
   name: sample_valve
+  only_if_needed: false
 - title: Кран сэмплера → КС-ПРОКАЧКА
   op: require_setup
   message: Завершить Home C на установке, сохранить рабочее смещение от HOME и заменить

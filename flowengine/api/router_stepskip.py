@@ -21,6 +21,7 @@ class StepCheckStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     axes: list[str] = Field(min_length=1)
     tolerance_steps: float = Field(default=8.0, ge=0)
+    both_endstops: bool = False
 
 
 def _targets(ctx: AppContext, axes: list[str]) -> list[str]:
@@ -60,6 +61,7 @@ def _summarize(details: dict[str, Any]) -> dict[str, Any]:
             "referenced": bool(detail.get("referenced")),
             "home_side": detail.get("home_side"),
             "warning": check.get("warning"),
+            "endstops": detail.get("endstops", {}),
         }
     return {
         "status": "STEP_LOSS" if any_loss else "OK",
@@ -72,7 +74,7 @@ def _summarize(details: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _run_job(ctx: AppContext, targets: list[str], tolerance: float, job: dict[str, Any]) -> None:
+async def _run_job(ctx: AppContext, targets: list[str], tolerance: float, job: dict[str, Any], *, both_endstops=False) -> None:
     async def progress(detail: str) -> None:
         job["detail"] = detail
         if ctx.state.state == State.HOMING:
@@ -80,7 +82,7 @@ async def _run_job(ctx: AppContext, targets: list[str], tolerance: float, job: d
 
     try:
         details = await ctx.sender.check_reference(
-            targets, tolerance_steps=tolerance, progress=progress
+            targets, tolerance_steps=tolerance, progress=progress, both_endstops=both_endstops
         )
         summary = _summarize(details)
         job["result"] = summary
@@ -127,7 +129,8 @@ async def start(body: StepCheckStartRequest, ctx: AppContext = Depends(get_ctx))
     await ctx.state.transition(State.HOMING, detail=job["detail"])
     job["state"] = "running"
     task = asyncio.create_task(
-        _run_job(ctx, targets, body.tolerance_steps, job), name=f"step-check-{job_id}"
+        _run_job(ctx, targets, body.tolerance_steps, job, both_endstops=body.both_endstops),
+        name=f"step-check-{job_id}"
     )
     job["task"] = task
     return {

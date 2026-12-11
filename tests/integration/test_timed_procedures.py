@@ -134,7 +134,8 @@ def test_distance_over_time_converts_steps_to_axis_units(bench):
     assert client.put("/api/procedures/distance_time", json=proc).status_code == 200
     assert client.post("/api/procedures/distance_time/run", json={}).status_code == 200
     assert wait(client)["error"] is None
-    assert any(command == "G1 X10.0000 F300.000" for command in transport.commands)
+    moves = [{t[0]: float(t[1:]) for t in c.split()[1:]} for c in transport.commands if c.startswith("G1 ")]
+    assert {"X": 10.0, "F": 300.0} in moves
 
 
 @pytest.mark.parametrize("step", [
@@ -190,3 +191,97 @@ def test_excess_speed_does_not_silently_extend_timed_motion(bench):
     assert result.status_code == 409
     assert "выше предела" in result.json()["detail"]
     assert transport.commands == before
+
+
+def test_inline_loop_round_trip_preview_and_selected_execution(bench):
+    client, transport = bench
+    url = "/api/procedures/inline_example"
+    loop = {
+        "op": "repeat_inline", "times": 3,
+        "steps": [{"op": "log", "message": "base"}],
+        "overrides": {"2": {"1.message": "changed"}},
+    }
+    source = {"name": "inline_example", "draft": True, "steps": [loop]}
+    assert client.put(url, json=source).status_code == 200
+    assert client.get(url).json()["steps"][0]["overrides"] == loop["overrides"]
+    before = list(transport.commands)
+    response = client.post(url + "/preview", json={})
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert [s["message"] for s in preview["steps"]] == ["base", "changed", "base"]
+    assert transport.commands == before
+    assert client.post(url + "/run", json={}).status_code == 409
+    assert client.post(url + "/steps/1/run", json={}).status_code == 200
+    assert wait(client)["error"] is None
+
+    loop["steps"] = [{"op": "move", "axis": "X", "by": 1}]
+    loop["overrides"] = {"3": {"1.axis": "missing"}}
+    assert client.put(url, json=source).status_code == 200
+    preview = client.post(url + "/preview", json={}).json()
+    assert any("unknown axis" in issue for issue in preview["execution_issues"])
+    assert client.post(url + "/steps/1/run", json={}).status_code == 409
+
+
+def test_named_valve_repeat_matrix_round_trip_and_source_revision(bench):
+    client, transport = bench
+    url = "/api/procedures/showcase_valves_repeat"
+    child_url = "/api/procedures/showcase_valves_together"
+    child = {"name": "showcase_valves_together", "steps": [
+        {"op": "require_reference", "axes": ["A", "B", "C"]},
+        {"op": "set_valves", "positions": {"sample_valve": "sample", "wash_valve": "wash", "sheath_valve": "sample"}},
+        {"op": "dwell", "seconds": 1.0},
+        {"op": "set_valves", "positions": {"sample_valve": "pump", "wash_valve": "pump", "sheath_valve": "pump"}},
+        {"op": "dwell", "seconds": 1.0},
+    ]}
+    loop = {"op": "repeat", "procedure": child["name"], "times": "${cycles}"}
+    parent = {"name": "showcase_valves_repeat", "parameters": {
+        "cycles": {"type": "integer", "default": 3, "minimum": 1, "maximum": 1000}
+    }, "steps": [loop]}
+    before = list(transport.commands)
+    assert client.put(child_url, json=child).is_success
+    assert client.put(url, json=parent).is_success
+    assert len(client.post(url + "/preview", json={}).json()["steps"]) == 15
+    source = client.get(child_url + "/matrix-source").json()
+    assert source["steps"][2]["seconds"] == 1
+    assert source["parameters"] == {}
+    loop.update(ramps={"3.seconds": {"start": 2, "increment": 1}},
+                overrides={"2": {"3.seconds": 8, "2.positions.sample_valve": "pump"}})
+    assert client.put(url, json=parent).status_code == 422
+    loop["source_revision"] = source["revision"]
+    assert client.put(url, json=parent).is_success
+    assert any(p.get("name") == parent["name"] and p["composite"]
+               for p in client.get("/api/procedures").json())
+    saved = client.get(url).json()["steps"][0]
+    for key, value in loop.items():
+        assert saved[key] == value
+    preview = client.post(url + "/preview", json={}).json()
+    assert [s["seconds"] for s in preview["steps"][2::5]] == [2, 8, 4]
+    assert [s["positions"]["sample_valve"] for s in preview["steps"][1::5]] == ["sample", "pump", "sample"]
+
+    child["steps"].reverse()
+    assert client.put(child_url, json=child).is_success
+    assert client.get(child_url + "/matrix-source").json()["revision"] != source["revision"]
+    for endpoint in ["/preview", "/run", "/steps/1/run"]:
+        response = client.post(url + endpoint, json={})
+        assert response.status_code == 409
+        assert child["name"] in response.json()["detail"]
+    assert transport.commands == before
+
+
+def test_named_repeat_patches_child_after_argument_resolution(bench):
+    client, _ = bench
+    child = {"name": "wait_child", "parameters": {"wait": {"type": "number", "default": 1}},
+             "steps": [{"op": "dwell", "seconds": "${wait}"}]}
+    url = "/api/procedures/wait_child"
+    assert client.put(url, json=child).is_success
+    source = client.get(url + "/matrix-source").json()
+    assert source["steps"][0]["seconds"] == "${wait}"
+    assert source["parameters"]["wait"]["default"] == 1
+    parent = {"name": "wait_parent", "parameters": {"pause": {"type": "number", "default": 4}},
+              "steps": [{"op": "repeat", "procedure": "wait_child", "times": 2,
+                         "parameters": {"wait": "${pause}"}, "overrides": {"2": {"1.seconds": 7}},
+                         "source_revision": source["revision"]}]}
+    url = "/api/procedures/wait_parent"
+    assert client.put(url, json=parent).is_success
+    preview = client.post(url + "/preview", json={"pause": 5}).json()
+    assert [s["seconds"] for s in preview["steps"]] == [5, 7]

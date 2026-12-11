@@ -4,7 +4,7 @@ body { font-family:'Segoe UI Variable','Segoe UI',sans-serif; font-size:14px; }
 .topbar h1 { font-size:21px; letter-spacing:-.5px; }
 .brand-icon { display:inline-grid; place-items:center; width:30px; height:32px; background:var(--accent); color:#142732; border-radius:9px; margin-right:5px; }
 .topbar h1 small { display:block; font-size:9px; font-weight:500; letter-spacing:2px; color:var(--muted); margin:14px 0 0 3px; }
-.topbar nav { display:grid; gap:8px; }
+.topbar nav { display:grid; gap:8px; min-height:0; overflow-y:auto; }
 .topbar nav a { margin:0; padding:13px 14px; border-radius:8px; color:#b8c0ce; }
 .topbar nav a:hover { background:#2a3039; }
 .topbar nav a.current { background:#263e4c; color:#7ad6ff; box-shadow:inset 3px 0 #60cdff; }
@@ -51,7 +51,22 @@ fieldset { border:1px solid var(--border); border-radius:8px; padding:18px; marg
 .procedure-step,.parameter-field { background:#1c2027; }
 .logbar { left:232px; background:#1c2027; border-top:1px solid var(--border); padding:12px 22px; max-height:88px; z-index:20; }
 .logbar #abort-btn { border:1px solid #a04d59; background:#542b34; color:#ffb7bf; border-radius:8px; }
-.logbar #reconnect-btn { flex-shrink:0; }
+.logbar #reconnect-btn, .logbar #abort-btn { flex-shrink:0; }
+#stop-status, #proc-action-status { color:var(--text); max-width:38ch; overflow-wrap:anywhere; }
+#stop-status:empty, #proc-action-status:empty { display:none; }
+.topbar .service-nav { margin:0; padding:6px; min-width:0; }
+.service-nav > summary { padding:8px; }
+.service-nav[open] > summary { margin-bottom:4px; }
+.topbar nav .service-nav > a {
+  display:block;
+  margin:0;
+  padding:7px 9px 7px 14px;
+  overflow-wrap:anywhere;
+}
+.topbar nav .service-nav > a:focus-visible { outline-offset:-2px; }
+#instrument-home-panel .constructor-actions { margin:10px 0; }
+#instrument-home-panel details { margin-top:8px; }
+#instrument-home-offsets form { display:grid; gap:6px; margin-top:8px; }
 #reconnect-status { max-width:400px; color:#d6c191; font-size:12px; align-self:center; }
 .json-editor { font-family:var(--mono); font-size:12px; }
 @media(max-width:1150px) { .topbar{width:194px;padding:26px 12px} main{margin-left:194px;padding:22px 20px 120px}.logbar{left:194px}.profile-editbar .actions{margin-left:0} }
@@ -104,6 +119,12 @@ fieldset { border:1px solid var(--border); border-radius:8px; padding:18px; marg
 .empty-steps { list-style:none; color:var(--muted); }
 .service-controls { margin-top:26px; }
 .yaml-workspace { padding:16px; }
+.yaml-workspace .constructor-actions label, .yaml-folder-location label { display:grid; gap:4px; min-width:0; }
+.yaml-workspace select { width:100%; }
+.yaml-folder-location { display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-top:12px; }
+.yaml-folder-location label { flex:1 1 240px; }
+.yaml-folder-location input { width:100%; font-family:var(--mono); }
+.yaml-files .constructor-actions { align-items:end; }
 .editor-toolbar { position:sticky; top:0; z-index:2; background:var(--panel); padding:8px 0; }
 .yaml-code { display:flex; height:65vh; min-height:350px; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
 .yaml-code pre,.yaml-code textarea { font:14px/1.6 Consolas,monospace; margin:0; padding:12px; border:0; border-radius:0; background:#14181e; white-space:pre; tab-size:2; }
@@ -120,4 +141,27 @@ fieldset { border:1px solid var(--border); border-radius:8px; padding:18px; marg
 .editor-focus .yaml-code { height:76vh; }
 .service-controls > summary { margin-bottom:16px; }
 @media(max-width:1080px) { .constructor-layout { grid-template-columns:1fr; } .procedure-library { border:0; border-bottom:1px solid var(--border); padding:0 0 16px; } #proc-list { display:flex; flex-wrap:wrap; gap:8px; max-height:180px; } #proc-list li { min-width:160px; flex:1 1 180px; margin:0; } }
-@media(max-width:760px) { .topbar { position:static; width:auto; padding:16px; gap:16px; } .topbar nav { display:flex; flex-wrap:wrap; gap:4px; } .topbar nav a { padding:8px; } .topbar h1 small,.topbar .status { display:none; } main { margin-left:0; padding:16px 12px 140px; } .logbar { left:0; } .panel { padding:16px; } .constructor-actions button { flex:1 1 140px; } }
+@media(max-width:760px) { .topbar { position:static; width:auto; padding:16px; gap:16px; } .topbar nav { display:flex; flex-wrap:wrap; gap:4px; overflow:visible; } .topbar .service-nav { flex-basis:100%; } .topbar nav a { padding:8px; } .topbar h1 small,.topbar .status { display:none; } main { margin-left:0; padding:16px 12px 140px; } .logbar { left:0; } .panel { padding:16px; } .constructor-actions button { flex:1 1 140px; } }
+
+.topbar .nav-brand { display:flex; align-items:center; gap:8px; justify-content:space-between; }
+#nav-toggle { display:grid; place-items:center; flex:none; width:34px; height:34px; padding:0; color:var(--muted); background:transparent; border:1px solid var(--border); border-radius:9px; font-size:16px; }
+#main-navigation > a, #main-navigation .service-nav > summary { display:flex; align-items:center; gap:11px; }
+#main-navigation svg { width:18px; height:18px; flex:none; fill:none; stroke:currentColor; stroke-width:1.55; stroke-linecap:round; stroke-linejoin:round; }
+#main-navigation .service-nav { border:0; padding:0; }
+#main-navigation .service-nav > summary { padding:10px 14px; list-style:none; }
+#main-navigation .service-nav > summary::-webkit-details-marker { display:none; }
+@media(min-width:761px) {
+  .topbar { padding-block:19px; gap:24px; }
+  .nav-compact .topbar { width:60px; padding-inline:7px; align-items:center; }
+  .nav-compact:not(.editor-focus) main { margin-left:60px; }
+  .nav-compact:not(.editor-focus) .logbar { left:60px; }
+  .nav-compact #main-navigation { width:100%; }
+  .nav-compact #main-navigation > a,.nav-compact #main-navigation .service-nav > summary { justify-content:center; padding:12px 0; }
+  .nav-compact .topbar h1,.nav-compact #main-navigation .nav-label,.nav-compact .topbar #state-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .nav-compact #main-navigation .service-nav > a { display:none; }
+}
+@media(max-width:760px) {
+  .topbar { gap:8px; padding:8px 12px; }
+  .topbar h1 { font-size:16px; }
+  .nav-compact #main-navigation { display:none; }
+}

@@ -1,20 +1,94 @@
-import { api } from "../api.js";
+import { api, request } from "../api.js?v=2";
+import { renderRepeatMatrix, remapRepeatMatrixPaths, remapParallelMatrixPaths } from "./procedure-repeat-matrix.js?v=6";
 
+import { createProcedureBoard } from "./procedure-board.js?v=4";
+
+const board = createProcedureBoard(() => ({ name: savedName, steps: procedure.steps }));
 const $ = id => document.getElementById(id);
 const axes = () => hardware.device_map.axes;
 const valves = () => hardware.device_map.valves;
 const pumps = () => hardware.device_map.pumps || [];
 const valveNames = { wash_valve: "Кран промывки", sheath_valve: "Кран обжимающей жидкости", sample_valve: "Кран сэмплера" };
 const pumpNames = { sample_pump: "Насос суспензии", sheath_pump: "Насос обжимающей жидкости", wash_pump: "Насос промывки" };
+const legacyParallel = new Set(["set_valves", "move_multi", "move_multi_for", "pump_multi"]);
+const parallelActions = new Set(["set_valve", "move", "move_for", "pump"]);
 const opNames = Object.fromEntries([...$("step-op").options].map(o => [o.value, o.textContent]));
+for (const op of legacyParallel) opNames[op] = "Одновременно";
 let hardware = { device_map: { axes: [], valves: [], pumps: [] } };
 let knownProcedures = [];
 let editing = null;
+let insertion = null;
+let editorReturn = null;
+let editorDirty = false;
 let busy = true;
 let running = false;
+let stopPending = false;
 let activeStatus = {};
 let procedure = emptyProcedure();
 let savedText = "";
+let savedName = null;
+let drafts = [];
+let moving = null;
+let lastMove = null;
+let stepSerial = 0;
+let matrixLoad = 0;
+let variableReturn = null;
+let variableInput = null;
+let variableFilter = null;
+let variablePicker = null;
+const stepKeys = new WeakMap();
+const openGroups = new WeakSet();
+const matrixButton = el("button", "Матрица и график");
+matrixButton.type = "button";
+matrixButton.className = "procedure-create";
+const cycleVariables = el("button", "Переменные цикла");
+cycleVariables.type = "button";
+$("step-cycle-actions").append(matrixButton, cycleVariables);
+const editorFeedback = el("p", "", "procedure-editor-feedback");
+editorFeedback.setAttribute("role", "alert");
+editorFeedback.hidden = true;
+$("step-fields").after(editorFeedback);
+const variableFeedback = el("p", "", "procedure-editor-feedback");
+variableFeedback.setAttribute("role", "status");
+variableFeedback.hidden = true;
+$("procedure-variables-panel").append(variableFeedback);
+const allVariables = el("button", "Все переменные");
+allVariables.type = "button";
+allVariables.hidden = true;
+const variableEmpty = el("p", "", "hint");
+$("procedure-variables-title").after(allVariables);
+$("proc-parameter-fields").after(variableEmpty);
+
+const pendingStep = () => editorDirty || drafts.length > 0;
+const isRepeat = step => step?.op === "repeat" || step?.op === "repeat_inline";
+const isGroup = step => step?.op === "repeat_inline" || step?.op === "parallel";
+const hasRepeatSettings = step => Object.keys(step.overrides || {}).length > 0 || Object.keys(step.ramps || {}).length > 0;
+const parameterName = value => typeof value === "string" && /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value)?.[1];
+const ruQuantity = new Intl.PluralRules("ru");
+
+function acceptsGroupAction(group, operation, replaced = null) {
+  if (group?.op !== "parallel") return true;
+  if (!parallelActions.has(operation)) return false;
+  return (group.steps || []).every(step => step === replaced || (step.op === "set_valve") === (operation === "set_valve"));
+}
+
+function resolveParameter(value, parameters) {
+  const name = parameterName(value);
+  return name ? parameters[name] : value;
+}
+
+function repeatCount(step) {
+  if (Number.isInteger(step.times)) return step.times;
+  try { return resolveParameter(step.times, parseParameters()); }
+  catch { return undefined; }
+}
+
+function repeatSummary(step) {
+  const count = repeatCount(step);
+  if (!Number.isInteger(count)) return "Число повторов задаётся при запуске";
+  const endings = { one: "повтор", few: "повтора", many: "повторов" };
+  return `${count} ${endings[ruQuantity.select(count)] || "повтора"}`;
+}
 
 function emptyProcedure() {
   return { name: "new_procedure", title: "", description: "", version: 1, draft: true, parameters: {}, steps: [] };
@@ -42,81 +116,341 @@ function syncHeader() {
 function syncEditor() {
   syncHeader();
   $("proc-detail").value = JSON.stringify(procedure, null, 2);
+  const yamlLink = $("open-proc-yaml");
+  yamlLink.hidden = procedure.name !== savedName;
+  if (!yamlLink.hidden) yamlLink.href = `/config/editor?kind=procedures&name=${encodeURIComponent(savedName)}`;
   updateButtons();
 }
 
 function updateButtons() {
-  for (const id of ["save-proc", "copy-proc", "new-proc", "preview-proc", "apply-json", "add-step", "save-run-defaults", "add-parameter"]) $(id).disabled = busy || running;
+  for (const id of ["save-proc", "copy-proc", "new-proc", "preview-proc", "apply-json", "add-step", "create-step", "save-run-defaults", "add-parameter"]) $(id).disabled = busy || running;
+  $("add-step").disabled = busy || running || !$("step-op").value;
+  $("stage-step").disabled = $("add-step").disabled;
+  if (!$("step-editor").hidden) $("cancel-step-edit").textContent = editorDirty ? "Отменить" : "Закрыть";
   const reason = busy ? "Подождите, выполняется загрузка или сохранение."
     : running ? "Сейчас выполняется процедура."
+    : editorDirty ? "Завершите редактирование шага."
+    : drafts.length ? "Разместите подготовленные шаги в процедуре."
     : !procedure.steps.length ? "Добавьте хотя бы один шаг."
-    : procedure.steps.some(s => s.op === "require_setup") ? "В процедуре остались шаги «Требуется настройка»."
+    : hasStep(procedure.steps, step => step.op === "require_setup") ? "В процедуре остались шаги «Требуется настройка»."
+    : hasStep(procedure.steps, step => step.op === "repeat_inline" && !step.steps?.length) ? "Добавьте шаги внутрь пустого цикла."
+    : hasStep(procedure.steps, step => step.op === "parallel" && (step.steps?.length || 0) < 2) ? "В блоке «Одновременно» нужны хотя бы два действия."
     : "";
   $("run-proc").disabled = Boolean(reason);
   $("run-proc").textContent = $("proc-draft").checked ? "Проверить и запустить" : "Запустить процедуру";
   $("run-proc").title = reason || "Выполнить выбранную процедуру на аппарате";
-  $("proc-launch-hint").textContent = reason || `Выбрана: ${procedure.title || procedure.name}. Перед запуском проверим параметры и нули.`;
-  $("abort-proc").disabled = !running;
-  for (const button of $("proc-steps").querySelectorAll("button")) {
-    const index = Number(button.dataset.index);
-    button.disabled = busy || running || (button.dataset.action === "up" && index === 0)
-      || (button.dataset.action === "down" && index === procedure.steps.length - 1)
-      || (button.dataset.action === "run" && procedure.steps[index]?.op === "require_setup");
+  if ($("proc-launch-hint").textContent !== reason) $("proc-launch-hint").textContent = reason;
+  $("abort-proc").disabled = !(running || busy) || stopPending;
+  $("proc-park-after").disabled = busy || running;
+  $("procedure-builder").classList.toggle("procedure-running", running);
+  for (const area of ["proc-steps", "step-staging", "step-editor", "loop-matrix", "procedure-variables-panel"]) $(area).inert = busy || running;
+  matrixButton.disabled = busy || running;
+  cycleVariables.disabled = busy || running;
+  $("open-procedure-variables").disabled = busy || running;
+  $("create-parallel-block").disabled = busy || running;
+  if ($("undo-step-placement")) $("undo-step-placement").disabled = busy || running;
+  for (const button of $("proc-list").querySelectorAll("button")) {
+    button.disabled = busy || running;
+    button.setAttribute("aria-current", String(button.dataset.open === savedName));
   }
-  for (const button of $("proc-list").querySelectorAll("button")) button.disabled = busy || running;
 }
 
-function describeStep(s) {
+function describeStep(s, parameters = {}) {
+  const display = value => {
+    const name = parameterName(value);
+    return name ? parameters[name] ?? procedure.parameters[name]?.default ?? name : value;
+  };
+  if (s.op === "parallel") {
+    const count = s.steps?.length || 0;
+    const endings = { one: "действие", few: "действия", many: "действий" };
+    return count ? `${count} ${endings[ruQuantity.select(count)]}` : "";
+  }
   if (s.op === "home_valve") return `${valveNames[s.name] || s.name}: HOME${s.only_if_needed ? " только при потере нуля" : " повторно"}, затем отход`;
-  if (s.op === "set_valve") return `${valveNames[s.name] || s.name} → сохранённое положение ${s.position}${s.feedrate != null ? "; скорость " + s.feedrate + " ед/мин" : ""}${s.acceleration != null ? "; ускорение " + s.acceleration : ""}`;
+  if (s.op === "set_valves") return Object.entries(s.positions).map(([name, position]) => `${valveNames[name] || name} → ${position}`).join(" · ");
+  if (s.op === "set_valve") return `${valveNames[s.name] || display(s.name)} → ${display(s.position)}${s.feedrate != null ? " · " + display(s.feedrate) + " ед/мин" : ""}`;
   if (s.op === "home") return `${s.axes?.join(", ") || "все оси"}: HOME ${s.only_if_needed ? "только при потере нуля" : "повторно"}`;
-  if (s.op === "move") return `${s.axis}: ${s.to != null ? "в координату " + s.to : "на " + s.by} ${s.units === "steps" ? "шагов" : axisUnit(s.axis)}${s.duration_s != null ? "; номинальное время " + s.duration_s + " с" : s.feedrate != null ? "; скорость " + s.feedrate + " " + speedUnit(s.axis, s.speed_units) : ""}`;
-  if (s.op === "move_for") return `${s.axis}: ${s.direction === -1 ? "−" : "+"}, ${s.feedrate} ${speedUnit(s.axis, s.speed_units)} в течение ${s.seconds} с (без учёта разгона/торможения)`;
-  if (s.op === "move_multi_for") return `Вместе ${s.seconds} с: ` + Object.entries(s.axes).map(([axis, move]) => `${axis}: ${move.direction === -1 ? "−" : "+"}${move.feedrate} ${speedUnit(axis, move.speed_units)}`).join("; ");
+  if (s.op === "move") return `${display(s.axis)}: ${s.to != null ? "в координату " + display(s.to) : "на " + display(s.by)} ${s.units === "steps" ? "шагов" : axisUnit(display(s.axis))}${s.duration_s != null ? " · " + display(s.duration_s) + " с" : s.feedrate != null ? " · " + display(s.feedrate) + " " + speedUnit(display(s.axis), s.speed_units) : ""}`;
+  if (s.op === "move_for") return `${display(s.axis)} · ${display(s.seconds)} с · ${display(s.feedrate)} ${speedUnit(display(s.axis), s.speed_units)} · ${motionDirection(display(s.axis), s.direction)}`;
+  if (s.op === "move_multi_for") return `Вместе ${s.seconds} с: ` + Object.entries(s.axes).map(([axis, move]) => `${axis}: ${motionDirection(axis, move.direction)}, ${move.feedrate} ${speedUnit(axis, move.speed_units)}`).join("; ");
   if (s.op === "move_multi") return `Совместно: ${Object.entries(s.axes).map(([a, n]) => `${a} → ${n}${s.axis_feedrates ? ", " + s.axis_feedrates[a] + " " + speedUnit(a) : ""}`).join("; ")}${s.relative ? " (смещения)" : ""}${s.duration_s != null ? "; номинальное время " + s.duration_s + " с" : s.feedrate != null ? "; общая скорость " + s.feedrate : ""}`;
-  if (s.op === "pump") return `${pumpNames[s.name] || s.name}: ${s.volume_ul} мкл; ${s.flow_ul_min} мкл/мин; ${s.direction === "aspirate" ? "забор" : "подача"}`;
+  if (s.op === "pump") return `${pumpNames[s.name] || display(s.name)} · ${display(s.volume_ul)} мкл · ${display(s.flow_ul_min)} мкл/мин · ${s.direction === "aspirate" ? "забор" : "подача"}`;
   if (s.op === "pump_multi") return Object.entries(s.pumps).map(([name, d]) => `${pumpNames[name] || name}: ${d.volume_ul} мкл, ${d.flow_ul_min} мкл/мин${typeof d.volume_ul === "number" && typeof d.flow_ul_min === "number" ? ", номинально " + (60 * d.volume_ul / d.flow_ul_min).toFixed(2) + " с" : ""}`).join("; ");
-  if (s.op === "dwell") return `${s.seconds} с`;
+  if (s.op === "dwell") return `${display(s.seconds)} с`;
   if (s.op === "log" || s.op === "require_setup") return s.message;
   if (s.op === "checkpoint") return s.name;
   if (s.op === "require_reference") return `Проверить нули: ${s.axes.join(", ")}`;
-  if (s.op === "repeat") return `${s.procedure} × ${s.times}; параметры: ${JSON.stringify(s.parameters || {})}`;
-  if (s.op === "call") return `${s.procedure}; параметры: ${JSON.stringify(s.parameters || {})}`;
+  if (isRepeat(s)) return repeatSummary(s);
+  if (s.op === "call") return knownProcedures.find(item => item.name === s.procedure)?.title || s.procedure;
   if (s.op === "motors") return `${s.enabled ? "Удерживать" : "Отключить удержание, сбросить привязку"}: ${s.axes?.join(", ") || "все оси"}`;
   if (s.op === "read_sensors") return `${s.names?.join(", ") || "Все настроенные датчики"}: ${s.samples || 1} измерений${s.samples > 1 ? ", пауза " + s.interval_s + " с" : ""}${s.require_available ? "; отсутствие сигнала — ошибка" : ""}`;
   return JSON.stringify(s);
 }
 
-function renderSteps() {
-  $("proc-steps").replaceChildren();
-  if (!procedure.steps.length) $("proc-steps").append(el("li", "Добавьте первое действие ниже.", "empty-steps"));
-  procedure.steps.forEach((step, index) => {
-    const item = el("li", undefined, "procedure-step");
-    item.dataset.stepIndex = index;
-    item.classList.toggle("needs-setup", step.op === "require_setup");
-    item.classList.toggle("editing", index === editing);
-    item.append(el("strong", step.title || opNames[step.op] || step.op), el("p", describeStep(step), "step-description"));
-    const actions = el("div", undefined, "step-actions");
-    for (const [action, label] of [["up", "↑"], ["down", "↓"], ["edit", "Изменить"], ["copy", "Копия"], ["remove", "Удалить"], ["run", "Проверить этот шаг"]]) {
-      const button = el("button", label);
-      button.type = "button";
-      button.dataset.action = action;
-      button.dataset.index = index;
-      actions.append(button);
+function stepKey(step) {
+  if (!stepKeys.has(step)) stepKeys.set(step, String(++stepSerial));
+  return stepKeys.get(step);
+}
+
+const stepName = step => step.title || opNames[step.op] || step.op;
+
+function hasStep(steps, test) {
+  return steps.some(step => test(step) || (isGroup(step) && hasStep(step.steps || [], test)));
+}
+
+function locateStep(key, list = procedure.steps, owner = null) {
+  for (const [index, step] of list.entries()) {
+    if (stepKey(step) === key) return { step, list, index, owner };
+    if (isGroup(step)) {
+      const nested = locateStep(key, step.steps || [], step);
+      if (nested) return nested;
     }
-    item.append(actions);
-    $("proc-steps").append(item);
-  });
+  }
+  return null;
+}
+
+function findStep(key) {
+  return locateStep(key) || locateStep(key, drafts);
+}
+
+function stepButton(action, label, step, className) {
+  const button = el("button", label, className);
+  button.type = "button";
+  button.dataset.action = action;
+  button.dataset.key = stepKey(step);
+  return button;
+}
+
+function dropSlot(owner, next, label) {
+  const item = el("li", undefined, "procedure-drop-slot");
+  item.hidden = true;
+  item.dataset.dropOwner = owner ? stepKey(owner) : "root";
+  item.dataset.dropBefore = next ? stepKey(next) : "";
+  const button = el("button", label);
+  button.type = "button";
+  item.append(button);
+  return item;
+}
+
+function branchAxis(step, parameters) {
+  if (step.op === "set_valve") return valves().find(valve => valve.name === resolveParameter(step.name, parameters))?.axis;
+  if (step.op === "pump") return pumps().find(pump => pump.name === resolveParameter(step.name, parameters))?.axis;
+  return resolveParameter(step.axis, parameters);
+}
+
+function groupAdd(owner, className = "procedure-group-add") {
+  const inside = owner.op === "parallel" ? "+ Добавить в блок" : "+ Добавить в цикл";
+  return stepButton("add-inside", inside, owner, className);
+}
+
+function renderStepList(container, list, parameters, owner = null, staged = false) {
+  container.replaceChildren();
+  const stagingRoot = staged && !owner;
+  if (!list.length && !staged && !owner) container.append(el("li", "Добавьте первый шаг или блок «Одновременно».", "empty-steps"));
+  for (const [index, step] of list.entries()) {
+    if (!stagingRoot) container.append(dropSlot(owner, step, `Перед «${stepName(step)}»${owner ? ` внутри «${stepName(owner)}»` : ""}`));
+    const item = el("li", undefined, "procedure-step-row");
+    item.dataset.operation = step.op;
+    item.dataset.stepKey = stepKey(step);
+    item.classList.toggle("needs-setup", step.op === "require_setup");
+    item.classList.toggle("editing", step === editing);
+    item.classList.toggle("procedure-draft-step", stagingRoot);
+    item.classList.toggle("procedure-repeat-step", isRepeat(step));
+    item.classList.toggle("procedure-parallel-step", step.op === "parallel");
+    item.classList.toggle("procedure-group-lane", Boolean(owner));
+    const body = el("div", undefined, "procedure-step-body");
+    body.classList.toggle("procedure-group-head", isGroup(step));
+    const edit = stepButton("edit", undefined, step, "procedure-step-select");
+    edit.draggable = true;
+    edit.setAttribute("aria-pressed", String(step === editing));
+    const axis = owner?.op === "parallel" && branchAxis(step, parameters);
+    const counter = el("span", axis || (stagingRoot || owner?.op === "parallel" ? "•" : String(index + 1).padStart(2, "0")), "procedure-step-ordinal");
+    if (axis) counter.setAttribute("aria-label", `Ось ${axis}`);
+    else counter.setAttribute("aria-hidden", "true");
+    let title = stepName(step);
+    let detail = describeStep(step, parameters);
+    if (step.op === "set_valve") {
+      const name = resolveParameter(step.name, parameters) ?? step.name;
+      const valve = valveNames[name] || name;
+      title = step.title || valve;
+      const target = resolveParameter(step.position, parameters) ?? step.position;
+      detail = (step.title ? valve + " · " : "") + "Положение " + target;
+      if (step.feedrate != null) detail += " · " + (resolveParameter(step.feedrate, parameters) ?? step.feedrate) + " ед/мин";
+    }
+    const nodeAxis = branchAxis(step, parameters);
+    if (nodeAxis) item.dataset.axis = nodeAxis;
+    const caption = el("span", detail, "step-description");
+    if (isGroup(step)) caption.classList.add("procedure-group-kind");
+    edit.append(counter, el("strong", title), caption);
+    body.append(edit);
+    if (isGroup(step)) {
+      const addHere = groupAdd(step);
+      addHere.classList.add("procedure-group-header-add");
+      addHere.hidden = true;
+      body.append(addHere);
+      const fold = stepButton("fold", "", step, "procedure-fold");
+      fold.setAttribute("aria-controls", `procedure-group-${stepKey(step)}`);
+      body.append(fold);
+    }
+    if (isRepeat(step) && !staged) body.append(stepButton("cycle", "Настройки цикла", step, "procedure-cycle-link"));
+    if (stagingRoot) body.append(stepButton("place-root", "В процедуру", step, "procedure-stage-place"));
+    const menu = el("details", undefined, "procedure-step-menu");
+    const summary = el("summary", "⋯");
+    summary.setAttribute("aria-label", `Действия · ${stepName(step)}`);
+    const actions = el("div", undefined, "procedure-step-actions");
+    if (!stagingRoot) {
+      if (index === 0) actions.append(stepButton("add-before", "Добавить перед", step));
+      actions.append(stepButton("add-after", "Добавить после", step));
+      if (isGroup(step)) actions.append(stepButton("add-inside", "Добавить внутрь", step));
+    }
+    actions.append(stepButton("move", "Выбрать место", step), stepButton("copy", "Создать копию шага", step));
+    if (!stagingRoot && owner?.op !== "parallel" && parallelActions.has(step.op)
+        && acceptsGroupAction({ op: "parallel", steps: [step] }, list[index + 1]?.op)) {
+      actions.append(stepButton("group-next", "Одновременно со следующим", step));
+    }
+    if (!staged && !owner && !["require_setup", "repeat_inline"].includes(step.op)) actions.append(stepButton("run", "Выполнить этот шаг", step));
+    actions.append(stepButton("remove", "Удалить шаг", step));
+    menu.append(summary, actions);
+    body.append(menu);
+    item.append(body);
+    if (isGroup(step)) {
+      const children = el("ol", undefined, "procedure-step-children procedure-group-content");
+      children.id = `procedure-group-${stepKey(step)}`;
+      children.setAttribute("aria-label", `Шаги внутри «${stepName(step)}»`);
+      renderStepList(children, step.steps || [], parameters, step, staged);
+      item.append(children);
+    }
+    container.append(item);
+  }
+  if (!stagingRoot) container.append(dropSlot(owner, null, owner ? `Внутрь «${stepName(owner)}»` : "В конец процедуры"));
+  if (owner) {
+    const tail = el("li", undefined, list.length ? "procedure-group-tail" : "procedure-group-empty");
+    if (!list.length) {
+      const hint = owner.op === "parallel" ? "Добавьте два действия для совместного движения." : "Добавьте шаги, которые будут повторяться.";
+      tail.append(el("span", hint));
+    }
+    tail.append(groupAdd(owner));
+    container.append(tail);
+  }
+}
+
+function renderSteps() {
+  let parameters = {};
+  try { parameters = parseParameters(); } catch (_) { }
+  renderStepList($("proc-steps"), procedure.steps, parameters);
+  renderStepList($("draft-steps"), drafts, parameters, null, true);
+  $("step-staging").hidden = !drafts.length;
+  syncGroupVisibility();
   syncEditor();
 }
 
+function syncGroupVisibility() {
+  const mode = $("procedure-layout-mode").value;
+  const tree = mode !== "compact";
+  board.show(mode === "canvas");
+  $("proc-steps").classList.toggle("procedure-outline-tree", tree);
+  for (const button of $("step-tree").querySelectorAll('[data-action="fold"]')) {
+    const group = findStep(button.dataset.key)?.step;
+    if (!group) continue;
+    const expanded = Boolean(moving) || tree || !group.steps?.length || openGroups.has(group);
+    $(button.getAttribute("aria-controls")).hidden = !expanded;
+    button.parentElement.querySelector(".procedure-group-header-add").hidden = expanded;
+    button.hidden = tree || !group.steps?.length;
+    button.textContent = expanded ? "▾" : "▸";
+    button.setAttribute("aria-expanded", String(expanded));
+    button.setAttribute("aria-label", `${expanded ? "Свернуть" : "Раскрыть"} «${stepName(group)}»`);
+  }
+}
+
+function closeMatrix() {
+  matrixLoad += 1;
+  $("loop-matrix").hidden = true;
+  $("loop-matrix").replaceChildren();
+}
+
 function resetStepEditor() {
+  closeVariablePicker();
   editing = null;
-  $("step-title").value = "";
-  $("step-builder-title").textContent = "Добавить шаг";
-  $("add-step").textContent = "Добавить шаг";
-  $("cancel-step-edit").hidden = true;
-  renderStepFields();
+  insertion = null;
+  editorReturn = null;
+  editorDirty = false;
+  $("step-editor").hidden = true;
+  $("step-window").hidePopover();
+  $("step-insertion-context").hidden = true;
+  $("step-cycle-actions").hidden = true;
+  $("create-step").setAttribute("aria-expanded", "false");
+  closeMatrix();
+}
+
+function showEditorFeedback(message = "") {
+  editorFeedback.textContent = message;
+  editorFeedback.hidden = !message;
+}
+
+function firstStepField() {
+  return [...$("step-fields").querySelectorAll("input:not([type='hidden']):not([disabled]), select:not([disabled]), textarea:not([disabled])")].find(field => !field.closest("[hidden], details:not([open])") && field.getClientRects().length)
+    || $("step-editor").querySelector("#step-editor-advanced summary");
+}
+
+function updateStepSelection() {
+  for (const row of $("step-tree").querySelectorAll("[data-step-key]")) {
+    const selected = Boolean(editing && row.dataset.stepKey === stepKey(editing));
+    row.classList.toggle("editing", selected);
+    row.querySelector(":scope > .procedure-step-body .procedure-step-select")?.setAttribute("aria-pressed", String(selected));
+  }
+  syncGroupVisibility();
+  syncEditor();
+}
+
+function openStepEditor(step = null, target = null, focusReturn = step ? { step, action: "edit" } : null) {
+  if (editorDirty && (editing !== step || !step)) { showEditorFeedback("Сначала примените или отмените текущее изменение шага."); return; }
+  if (editorDirty) return;
+  closeMatrix();
+  editing = step;
+  insertion = step ? null : target || { owner: null };
+  editorReturn = focusReturn;
+  if (insertion?.owner) openGroups.add(insertion.owner);
+  showEditorFeedback();
+  const cycle = isRepeat(step);
+  $("step-title").value = step?.title || "";
+  const operation = $("step-op");
+  operation.querySelector("[data-legacy-op]")?.remove();
+  if (legacyParallel.has(step?.op)) {
+    const option = el("option", "Одновременно · сохранённый формат");
+    option.value = step.op;
+    option.dataset.legacyOp = "";
+    operation.append(option);
+  }
+  const owner = step ? findStep(stepKey(step))?.owner : insertion?.owner;
+  for (const option of operation.options) option.hidden = Boolean(option.value && option.value !== step?.op && !acceptsGroupAction(owner, option.value, step));
+  for (const group of operation.querySelectorAll("optgroup")) group.hidden = [...group.children].every(option => option.hidden);
+  operation.disabled = Boolean((isGroup(step) && step.steps?.length) || (cycle && hasRepeatSettings(step)));
+  operation.value = step?.op || "";
+  if (isGroup(step)) openGroups.add(step);
+  $("step-builder-title").textContent = cycle ? "Настройки цикла" : step ? stepName(step) : owner?.op === "parallel" ? "Добавить в блок" : "Добавить шаг";
+  $("add-step").textContent = step ? "Применить" : "Добавить";
+  $("cancel-step-edit").textContent = "Закрыть";
+  $("cancel-step-edit").hidden = false;
+  const advanced = $("step-editor-advanced");
+  advanced.open = false;
+  if (step) advanced.querySelector(".step-fields").append($("step-op-field"));
+  else $("step-operation").append($("step-op-field"));
+  $("step-operation").hidden = Boolean(step);
+  $("stage-step").hidden = Boolean(step);
+  const context = $("step-insertion-context");
+  const anchor = insertion?.before || insertion?.after;
+  context.textContent = anchor ? `${insertion.before ? "Перед" : "После"} «${stepName(anchor)}»`
+    : insertion?.owner ? `Внутри «${stepName(insertion.owner)}»` : "В конец процедуры";
+  context.hidden = !insertion;
+  $("step-cycle-actions").hidden = !cycle;
+  matrixButton.hidden = step?.op === "repeat_inline" && !step.steps?.length;
+  renderStepFields(step || {});
+  $("step-editor").hidden = false;
+  $("step-window").showPopover();
+  $("create-step").setAttribute("aria-expanded", "true");
+  if (insertion?.owner && !document.getElementById(`procedure-group-${stepKey(insertion.owner)}`)) renderSteps();
+  else updateStepSelection();
+  const first = cycle ? $("step-run-times") || $("step-times") || matrixButton : step ? firstStepField() : operation;
+  first?.focus();
 }
 
 function rememberProcedure(name) {
@@ -128,12 +462,20 @@ function rememberProcedure(name) {
 
 function setProcedure(value, saved = true) {
   if (!value || typeof value !== "object" || !Array.isArray(value.steps)) throw new Error("У процедуры должен быть список steps");
+  board.reset();
   procedure = structuredClone(value);
+  savedName = saved ? procedure.name : null;
+  board.restore();
+  drafts = [];
+  moving = null;
+  lastMove = null;
+  placementStatus("");
   procedure.parameters ||= {};
   $("proc-name").value = procedure.name;
   $("proc-title").value = procedure.title || "";
   $("proc-description").value = procedure.description || "";
   $("proc-draft").checked = Boolean(procedure.draft);
+  closeVariables(false);
   resetStepEditor();
   renderParameterFields();
   renderSteps();
@@ -141,11 +483,21 @@ function setProcedure(value, saved = true) {
   if (saved) rememberProcedure(procedure.name);
 }
 
+function confirmAction(message, accept) {
+  const dialog = $("procedure-confirm");
+  if (dialog.open) return Promise.resolve(false);
+  $("confirm-message").textContent = message;
+  $("confirm-accept").textContent = accept;
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue === "accept"), { once: true }));
+}
+$("confirm-stop").onclick = () => { $("procedure-confirm").close("cancel"); $("abort-btn").click(); };
 function mayReplaceProcedure() {
   syncHeader();
-  if (!procedure.steps.length && !procedure.title && !procedure.description && !Object.keys(procedure.parameters).length) return true;
-  return (editing === null && JSON.stringify(procedure) === savedText)
-    || window.confirm("В редакторе есть несохранённые изменения. Открыть другую процедуру и потерять их?");
+  if (!pendingStep() && !procedure.steps.length && !procedure.title && !procedure.description && !Object.keys(procedure.parameters).length) return true;
+  return (!pendingStep() && JSON.stringify(procedure) === savedText)
+    || confirmAction("Оставить текущую процедуру без сохранения изменений?", "Продолжить без сохранения");
 }
 
 function renderParameterFields(preserve = false) {
@@ -154,7 +506,9 @@ function renderParameterFields(preserve = false) {
   const values = {};
   $("proc-parameter-fields").replaceChildren();
   for (const [name, definition] of Object.entries(procedure.parameters)) {
-    const label = el("label", definition.description || name, "parameter-field");
+    const card = el("div", undefined, "parameter-field");
+    card.dataset.variableCard = name;
+    const label = el("label", definition.description || name);
     const input = definition.type === "boolean" ? el("select") : el("input");
     if (definition.type === "boolean") {
       for (const [v, text] of [["", "Не задано"], ["true", "Да"], ["false", "Нет"]]) {
@@ -170,22 +524,188 @@ function renderParameterFields(preserve = false) {
     if (current != null) { values[name] = current; input.value = current; }
     input.dataset.parameter = name;
     input.dataset.type = definition.type;
-    const remove = el("button", "Убрать параметр"); remove.type = "button"; remove.dataset.removeParameter = name;
-    label.append(input, el("small", `Ссылка в шаге: ${"${" + name + "}"}`), remove);
-    $("proc-parameter-fields").append(label);
+    const configure = el("button", "Настроить"); configure.type = "button"; configure.dataset.configureParameter = name;
+    const remove = el("button", "Удалить"); remove.type = "button"; remove.dataset.removeParameter = name;
+    const controls = el("details", undefined, "procedure-variable-actions");
+    const summary = el("summary", "⋯");
+    summary.setAttribute("aria-label", `Действия с переменной ${name}`);
+    controls.append(summary, configure, remove);
+    label.append(input);
+    card.append(label);
+    if (definition.description && definition.description !== name) card.append(el("small", name));
+    card.append(controls);
+    $("proc-parameter-fields").append(card);
   }
-  if (!Object.keys(procedure.parameters).length) $("proc-parameter-fields").textContent = "У этой процедуры нет параметров запуска.";
   $("proc-parameters").value = JSON.stringify(values, null, 2);
   $("numeric-parameters").replaceChildren(...Object.entries(procedure.parameters)
     .filter(([, definition]) => ["number", "integer"].includes(definition.type))
     .map(([name, definition]) => { const option = el("option"); option.value = "${" + name + "}"; option.label = definition.description || name; return option; }));
+  refreshVariableFilter();
 }
+
+function showVariableFeedback(message = "") {
+  variableFeedback.textContent = message;
+  variableFeedback.hidden = !message;
+}
+
+function collectParameterNames(value, names = new Set()) {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) collectParameterNames(child, names);
+  } else {
+    const name = parameterName(value);
+    if (name) names.add(name);
+  }
+  return names;
+}
+
+function closeVariablePicker(focus = false) {
+  if (!variablePicker) return;
+  const { button, select } = variablePicker;
+  variablePicker = null;
+  select.remove();
+  button.setAttribute("aria-expanded", "false");
+  if (focus) button.focus();
+}
+
+function bindVariable(input, name) {
+  input.value = "${" + name + "}";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.focus();
+}
+
+function variableField(label, input, title) {
+  const row = el("div", undefined, "procedure-value-field");
+  const button = el("button", "Переменная", "procedure-bind-variable");
+  button.type = "button";
+  button.setAttribute("aria-label", `Переменная для поля «${title}»`);
+  button.setAttribute("aria-expanded", "false");
+  row.append(label, button);
+  button.addEventListener("click", () => {
+    if (busy || running) return;
+    if (variablePicker?.button === button) { closeVariablePicker(true); return; }
+    closeVariablePicker();
+    const choices = Object.entries(procedure.parameters).filter(([, definition]) => ["number", "integer"].includes(definition.type));
+    if (!choices.length) { openVariables({ opener: button, input }); return; }
+    const select = el("select", undefined, "procedure-variable-picker");
+    select.setAttribute("aria-label", `Выбрать переменную для «${title}»`);
+    const placeholder = el("option", "Выберите переменную");
+    placeholder.disabled = true;
+    placeholder.value = "";
+    select.append(placeholder);
+    for (const [name, definition] of choices) {
+      const option = el("option", definition.description ? `${definition.description} · ${name}` : name);
+      option.value = name;
+      select.append(option);
+    }
+    const create = el("option", "Создать переменную…");
+    create.value = "+";
+    select.append(create);
+    select.value = parameterName(input.value) || "";
+    select.addEventListener("change", () => {
+      const chosen = select.value;
+      if (chosen === "+") openVariables({ opener: button, input });
+      else { closeVariablePicker(); bindVariable(input, chosen); }
+    });
+    select.addEventListener("keydown", event => {
+      if (event.key === "Escape") { event.preventDefault(); closeVariablePicker(true); }
+    });
+    variablePicker = { button, select };
+    button.setAttribute("aria-expanded", "true");
+    row.append(select);
+    select.focus();
+  });
+  return row;
+}
+
+function refreshVariableFilter() {
+  let visible = 0;
+  for (const card of $("proc-parameter-fields").querySelectorAll("[data-variable-card]")) {
+    card.hidden = variableFilter !== null && !variableFilter.has(card.dataset.variableCard);
+    if (!card.hidden) visible += 1;
+  }
+  $("procedure-variables-title").textContent = variableFilter ? "Переменные цикла" : "Переменные процедуры";
+  allVariables.hidden = !variableFilter;
+  variableEmpty.textContent = variableFilter ? "У этого цикла пока нет связанных переменных." : "Добавьте переменную, чтобы использовать одно значение в нескольких шагах.";
+  variableEmpty.hidden = visible > 0;
+}
+
+function editVariableDefinition(name = "", input = null) {
+  const definition = procedure.parameters[name];
+  $("variable-definition").open = true;
+  $("parameter-name").value = name;
+  $("parameter-name").readOnly = Boolean(name);
+  $("parameter-description").value = definition?.description || "";
+  $("parameter-type").value = definition?.type || "number";
+  $("parameter-type").disabled = Boolean(input);
+  const literal = input?.value.trim().replace(",", ".");
+  $("parameter-default").value = definition?.default ?? (literal && Number.isFinite(Number(literal)) ? literal : "");
+  $("parameter-min").value = definition?.minimum ?? "";
+  $("parameter-max").value = definition?.maximum ?? "";
+  $("add-parameter").textContent = input ? "Создать и связать" : name ? "Применить" : "Создать переменную";
+  showVariableFeedback();
+  $(name ? "parameter-description" : "parameter-name").focus();
+}
+
+const variablesHome = $("procedure-variables-panel").parentElement;
+function openVariables({ opener, input = null, cycle = null }) {
+  if (busy || running) return;
+  closeMatrix();
+  closeVariablePicker();
+  variableReturn = opener;
+  variableInput = input;
+  variableFilter = cycle ? collectParameterNames(cycle) : null;
+  if ($("step-window").matches(":popover-open")) $("step-window").append($("procedure-variables-panel"));
+  $("procedure-variables-panel").hidden = false;
+  $("open-procedure-variables").setAttribute("aria-expanded", "true");
+  $("run-parameters").open = true;
+  $("variable-definition").open = false;
+  $("parameter-name").readOnly = false;
+  $("parameter-type").disabled = false;
+  $("parameter-name").value = "";
+  $("parameter-description").value = "";
+  $("parameter-type").value = "number";
+  for (const id of ["parameter-default", "parameter-min", "parameter-max"]) $(id).value = "";
+  $("add-parameter").textContent = "Создать переменную";
+  refreshVariableFilter();
+  showVariableFeedback();
+  if (input) editVariableDefinition("", input);
+  else {
+    $("procedure-variables-title").tabIndex = -1;
+    $("procedure-variables-title").focus();
+  }
+}
+
+function closeVariables(restore = true) {
+  const target = variableReturn;
+  $("procedure-variables-panel").hidden = true;
+  if ($("procedure-variables-panel").parentElement !== variablesHome) variablesHome.insertBefore($("procedure-variables-panel"), $("step-tree").nextSibling);
+  $("open-procedure-variables").setAttribute("aria-expanded", "false");
+  variableReturn = variableInput = variableFilter = null;
+  if (restore) {
+    renderSteps();
+    (target?.isConnected ? target : $("open-procedure-variables")).focus();
+  }
+}
+
+$("open-procedure-variables").addEventListener("click", event => openVariables({ opener: event.currentTarget }));
+cycleVariables.addEventListener("click", () => openVariables({ opener: cycleVariables, cycle: editing }));
+$("close-procedure-variables").addEventListener("click", () => closeVariables());
+$("procedure-variables-panel").addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeVariables(); }
+});
+allVariables.addEventListener("click", () => {
+  variableFilter = null;
+  refreshVariableFilter();
+  $("procedure-variables-title").focus();
+});
 
 $("add-parameter").addEventListener("click", () => {
   if (busy || running) return;
   try {
     const name = $("parameter-name").value.trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error("Имя параметра: латинские буквы, цифры и _, первая — буква или _.");
+    if (!$("parameter-name").readOnly && Object.hasOwn(procedure.parameters, name)) throw new Error("Это имя уже занято. Откройте настройки существующей переменной.");
+    if (["__proto__", "constructor", "prototype"].includes(name)) throw new Error("Выберите другое имя переменной.");
     const type = $("parameter-type").value;
     const raw = $("parameter-default").value.trim();
     if (!raw) throw new Error("Укажите значение по умолчанию.");
@@ -204,22 +724,37 @@ $("add-parameter").addEventListener("click", () => {
       }
       if (definition.minimum != null && value < definition.minimum || definition.maximum != null && value > definition.maximum) throw new Error("Значение по умолчанию должно быть внутри границ.");
     }
-    procedure.parameters[name] = definition;
     const values = parseParameters(); values[name] = value;
+    procedure.parameters[name] = definition;
     $("proc-parameters").value = JSON.stringify(values);
     renderParameterFields(true); syncEditor();
-    show(`Параметр ${name} добавлен. В числовом поле шага выберите ${"${" + name + "}"}.`);
-  } catch (error) { show(error.message); }
+    const input = variableInput;
+    $("variable-definition").open = false;
+    if (input?.isConnected) {
+      closeVariables(false);
+      bindVariable(input, name);
+    } else {
+      showVariableFeedback(`Переменная «${definition.description || name}» сохранена в редакторе.`);
+      $("proc-parameter-fields").querySelector(`[data-parameter="${name}"]`)?.focus();
+    }
+  } catch (error) { showVariableFeedback(error.message); }
 });
 
 $("proc-parameter-fields").addEventListener("click", event => {
+  const edit = event.target.dataset.configureParameter;
   const name = event.target.dataset.removeParameter;
+  if (edit && !busy && !running) {
+    event.target.closest("details").open = false;
+    editVariableDefinition(edit);
+  }
   if (!name || busy || running) return;
-  if (JSON.stringify(procedure.steps).includes("${" + name + "}")) { show("Параметр используется в шагах. Сначала замените ссылки на него."); return; }
+  if (collectParameterNames([...procedure.steps, ...drafts]).has(name)) { showVariableFeedback("Переменная используется в шагах. Сначала уберите связь в соответствующем поле."); return; }
   delete procedure.parameters[name]; renderParameterFields(true); syncEditor();
+  $("procedure-variables-title").focus();
 });
 
 $("proc-parameter-fields").addEventListener("input", () => {
+  closeMatrix();
   const values = {};
   for (const input of $("proc-parameter-fields").querySelectorAll("[data-parameter]")) {
     if (input.value === "") continue;
@@ -228,10 +763,12 @@ $("proc-parameter-fields").addEventListener("input", () => {
   }
   $("proc-parameters").value = JSON.stringify(values, null, 2);
 });
+$("proc-parameters").addEventListener("input", closeMatrix);
 
-function field(key, title, value = "", choices = null) {
+function field(key, title, value = "", choices = null, allowVariable = true) {
   const label = el("label", title);
   const input = choices ? el("select") : el("input");
+  const numeric = !choices && ["feedrate", "duration_s", "seconds", "value", "acceleration", "volume_ul", "flow_ul_min", "times"].includes(key);
   input.id = `step-${key}`;
   if (choices) {
     for (const choice of choices) {
@@ -243,15 +780,68 @@ function field(key, title, value = "", choices = null) {
     }
   } else {
     input.type = "text";
-    if (["feedrate", "duration_s", "seconds", "value", "acceleration", "volume_ul", "flow_ul_min", "times"].includes(key)) input.setAttribute("list", "numeric-parameters");
+    if (numeric) input.setAttribute("list", "numeric-parameters");
   }
   if (value != null && value !== "") input.value = String(value);
   label.append(input);
-  $("step-fields").append(label);
+  $("step-fields").append(numeric && allowVariable ? variableField(label, input, title) : label);
   return input;
 }
 
-function help(text) { $("step-fields").append(el("p", text, "hint step-help")); }
+function help(text) {
+  let details = $("step-fields").querySelector(".procedure-step-help");
+  if (!details) {
+    details = el("details", undefined, "procedure-step-help");
+    details.append(el("summary", "Справка по шагу"));
+    $("step-fields").append(details);
+  }
+  details.append(el("p", text, "hint step-help"));
+}
+
+function repeatCountEditor(step) {
+  const name = parameterName(step.times);
+  const definition = name && procedure.parameters[name];
+  if (!definition || !["number", "integer"].includes(definition.type)) {
+    field("times", "Число повторов", step.times ?? 1);
+    return;
+  }
+  const label = el("label", "Число повторов");
+  const count = el("input");
+  count.id = "step-run-times";
+  count.type = "number";
+  count.min = Math.max(1, Math.ceil(definition.minimum ?? 1));
+  count.max = Math.min(1000, Math.floor(definition.maximum ?? 1000));
+  count.step = "1";
+  count.value = repeatCount(step) ?? "";
+  label.append(count);
+  $("step-fields").append(label);
+  const binding = field("times", "Ссылка на параметр", step.times, null, false);
+  const bindingField = binding.closest("label");
+  bindingField.classList.add("procedure-count-binding");
+  $("step-editor-advanced").append(bindingField);
+  count.addEventListener("change", () => {
+    if (!count.value || !count.reportValidity()) { count.value = repeatCount(step) ?? ""; return; }
+    try {
+      const values = parseParameters();
+      checkRepeatSettingsCount(step, count.valueAsNumber);
+      values[name] = count.valueAsNumber;
+      definition.default = count.valueAsNumber;
+      $("proc-parameters").value = JSON.stringify(values, null, 2);
+      const matchingField = [...$("proc-parameter-fields").querySelectorAll("[data-parameter]")].find(input => input.dataset.parameter === name);
+      if (matchingField) matchingField.value = String(values[name]);
+      closeMatrix();
+      renderSteps();
+    } catch (error) { count.value = repeatCount(step) ?? ""; show(error.message); }
+  });
+  binding.addEventListener("input", () => { count.disabled = binding.value !== step.times; });
+}
+
+function checkRepeatSettingsCount(step, count) {
+  const exact = Object.keys(step.overrides || {}).map(Number);
+  const keys = Object.values(step.ramps || {}).flatMap(rule => (rule.points || []).map(point => point.repeat));
+  const highest = Math.max(0, ...exact, ...keys);
+  if (count < highest) throw new Error(`Повтор ${highest} используется в матрице или кривой. Сначала уберите его настройку.`);
+}
 
 function childParameterFields(selected, parameters) {
   const panel = el("div");
@@ -265,10 +855,13 @@ function childParameterFields(selected, parameters) {
     panel.replaceChildren();
     const child = knownProcedures.find(p => p.name === selected.value);
     const definitions = child?.parameter_definitions || {};
-    const note = el("p", child ? `${child.title || child.name}: ${child.steps} шагов${child.draft ? ", черновик — для полного запуска сначала подготовьте дочернюю процедуру" : ""}. Пустое поле использует значение по умолчанию дочерней процедуры.` : "Сначала сохраните атомарную процедуру, затем выберите её здесь.", "hint");
-    panel.append(note);
+    const hasParameters = Object.keys(definitions).length > 0;
+    details.hidden = !hasParameters && !Object.keys(values).length;
+    panel.hidden = !hasParameters && Boolean(child) && !child.draft;
+    if (!child) panel.append(el("p", "Выберите сохранённую процедуру.", "hint"));
+    else if (child.draft) panel.append(el("p", "Выбранная процедура пока сохранена как черновик.", "hint"));
     for (const [name, definition] of Object.entries(definitions)) {
-      const label = el("label", `${name} · ${definition.description || definition.type}`);
+      const label = el("label", definition.description || name);
       const input = el("input");
       input.dataset.childParameter = name;
       input.dataset.type = definition.type;
@@ -305,6 +898,18 @@ function childParameterFields(selected, parameters) {
 }
 function axisChoices() { return axes().map(a => [a.marlin_axis, `${a.marlin_axis} · ${a.name} (${a.units})`]); }
 function motionAxisChoices() { return axisChoices().filter(([axis]) => !valves().some(v => v.axis === axis)); }
+function motionDirection(axis, direction) {
+  const sign = Number(direction) === -1 ? "−" : "+";
+  const cfg = axes().find(a => a.marlin_axis === axis);
+  if (!cfg?.axis_calibration || cfg.kind !== "syringe_pump") return sign;
+  const toward = Number(direction) === (cfg.axis_calibration.positive_toward_motor ? 1 : -1);
+  return `${sign} · ${toward ? "к мотору · набор" : "от мотора · подача"}`;
+}
+function directionChoices(axis) { return [1, -1].map(d => [String(d), motionDirection(axis, d)]); }
+function intakeHint() {
+  return axes().filter(a => a.kind === "syringe_pump" && a.axis_calibration).map(a =>
+    `${a.marlin_axis}: набор ${a.axis_calibration.positive_toward_motor ? "+" : "−"} к мотору`).join("; ");
+}
 function axisUnit(axis) { const unit = axes().find(a => a.marlin_axis === axis)?.units || "ед. оси"; return ({mm:"мм", deg:"°"})[unit] || unit; }
 function speedUnit(axis, unit = "axis/min") { return unit === "steps/s" ? "STEP/с" : axisUnit(axis) + (unit === "axis/s" ? "/с" : "/мин"); }
 function valveChoices() { return valves().map(v => [v.name, `${valveNames[v.name] || v.name} · ${v.axis}`]); }
@@ -326,10 +931,23 @@ function motionTimingFields(s, independent = false) {
 }
 
 function renderStepFields(s = {}) {
+  closeVariablePicker();
+  $("step-editor-advanced").querySelector(".procedure-count-binding")?.remove();
   $("step-fields").replaceChildren();
   const op = $("step-op").value;
   if (["home", "home_valve"].includes(op)) field("only_if_needed", "Когда искать ноль", String(s.only_if_needed ?? (s.op ? false : true)), [["true", "Только если привязка потеряна"], ["false", "Повторно, даже если ноль уже найден"]]);
-  if (op === "set_valve" || op === "home_valve") {
+  if (op === "parallel") {
+    field("acceleration", "Общее ускорение (необязательно)", s.acceleration);
+    if (!s.steps?.length) help("Добавьте внутрь шаги отдельных осей или кранов.");
+  } else if (op === "set_valves") {
+    for (const valve of valves()) {
+      const choices = [["", "Без изменения"], ["A", "Положение A"], ["B", "Положение B"],
+        ...Object.entries(valve.position_names || {}).map(([name, slot]) => [name, `${name} (${slot})`])];
+      const input = field(`group-valve-${valve.axis}`, valveNames[valve.name] || valve.name, s.positions?.[valve.name] || "", choices);
+      input.dataset.groupValve = valve.name;
+    }
+    help("Выберите сохранённые положения минимум двух кранов. При срабатывании общего концевика остановятся все движущиеся узлы.");
+  } else if (op === "set_valve" || op === "home_valve") {
     const selectedValve = field("name", "Кран", s.name, valveChoices());
     if (op === "set_valve") {
       const position = field("position", "Сохранённая позиция", s.position || "A", []);
@@ -356,10 +974,15 @@ function renderStepFields(s = {}) {
     motionTimingFields(s);
     field("units", "Единицы перемещения", s.units || "axis", [["axis", "Единицы оси из профиля"], ["steps", "Импульсы STEP"]]);
     field("speed_units", "Единицы скорости", s.speed_units || "axis/min", ["axis/min", "axis/s", "steps/s"]);
-    help("Выберите расстояние со скоростью либо расстояние со временем. Заданное время не учитывает разгон и торможение. Краны задаются действием «Положение крана».");
+    help(`${intakeHint()}. «На смещение» задаёт ход от текущего положения, «В координату» — абсолютную цель. Заданное время не учитывает разгон и торможение.`);
   } else if (op === "move_for") {
-    field("axis", "Ось", s.axis, motionAxisChoices());
-    field("direction", "Направление", String(s.direction ?? 1), [["1", "+"], ["-1", "−"]]);
+    const axis = field("axis", "Ось", s.axis, motionAxisChoices());
+    const direction = field("direction", "Направление", String(s.direction ?? 1), directionChoices(axis.value));
+    axis.addEventListener("change", () => {
+      const selected = direction.value;
+      direction.replaceChildren(...directionChoices(axis.value).map(([value, title]) => { const option = el("option", title); option.value = value; return option; }));
+      direction.value = selected;
+    });
     field("feedrate", "Скорость", s.feedrate ?? 120);
     field("speed_units", "Единицы скорости", s.speed_units || "axis/min", [["axis/min", "Единицы оси/мин (X/Y: мм/мин)"], ["axis/s", "Единицы оси/с (X/Y: мм/с)"], ["steps/s", "STEP/с"]]);
     field("seconds", "Время движения, с", s.seconds ?? 2);
@@ -373,7 +996,7 @@ function renderStepFields(s = {}) {
       row.append(el("legend", `${axis.marlin_axis} · ${pumpNames[pump?.name] || axis.name}`));
       const enabledLabel = el("label", "Участвует"); const enabled = el("input"); enabled.type = "checkbox"; enabled.dataset.timedEnabled = ""; enabled.checked = Boolean(move); enabledLabel.prepend(enabled); row.append(enabledLabel);
       const directionLabel = el("label", "Направление"); const direction = el("select"); direction.dataset.timedDirection = "";
-      for (const [value, title] of [["1", "+"], ["-1", "−"]]) { const option = el("option", title); option.value = value; direction.append(option); }
+      for (const [value, title] of directionChoices(axis.marlin_axis)) { const option = el("option", title); option.value = value; direction.append(option); }
       direction.value = String(move?.direction ?? 1); directionLabel.append(direction); row.append(directionLabel);
       const speedLabel = el("label", `Скорость привода ${axis.marlin_axis}`); const speed = el("input"); speed.dataset.timedFeedrate = ""; speed.setAttribute("list", "numeric-parameters"); speed.value = move?.feedrate ?? 120; speedLabel.append(speed); row.append(speedLabel);
       const unitsLabel = el("label", "Единицы скорости"); const units = el("select"); units.dataset.timedUnits = "";
@@ -399,7 +1022,7 @@ function renderStepFields(s = {}) {
     $("step-fields").append(grid);
     field("relative", "Координаты", String(s.relative ?? false), [["false", "Абсолютные"], ["true", "Смещения"]]);
     motionTimingFields(s, true);
-    help("Для двух насосов выберите «Своя скорость для каждого насоса»: задайте ход и скорость X и Y. Насосы начнут вместе, каждый завершит свой ход отдельно. Значения в мм и мм/мин для X/Y; калибровка объёма не нужна. Пустая координата исключает ось. Разгон и торможение влияют на время.");
+    help(`${intakeHint()}. Для набора задавайте «Смещения» со знаком нужного направления. В режиме «Своя скорость для каждого насоса» насосы начинают вместе и завершают каждый свой ход. Пустая координата исключает ось. Разгон и торможение влияют на время.`);
   } else if (op === "pump") {
     field("name", "Насос", s.name, pumpChoices());
     field("volume_ul", "Объём, мкл", s.volume_ul);
@@ -433,11 +1056,12 @@ function renderStepFields(s = {}) {
     field("message", op === "log" ? "Текст сообщения" : "Что требуется настроить", s.message);
     if (op === "require_setup") help("Этот пункт сохраняет незавершённую часть плана. Запуск будет запрещён, пока вы не замените или не удалите его.");
   } else if (op === "checkpoint") field("name", "Отметка этапа", s.name);
+  else if (op === "repeat_inline") repeatCountEditor(s);
   else if (op === "call" || op === "repeat") {
-    const selected = field("procedure", "Сохранённая процедура", s.procedure, knownProcedures.filter(p => p.ok && p.name !== procedure.name).map(p => [p.name, `${p.title || p.name} · ${p.composite ? "составная" : "атомарная"}${p.draft ? " · черновик" : ""}`]));
-    if (op === "repeat") field("times", "Число повторений", s.times ?? 1);
+    if (op === "repeat") repeatCountEditor(s);
+    const selected = field("procedure", op === "repeat" ? "Что повторять" : "Сохранённая процедура", s.procedure,
+      knownProcedures.filter(p => p.ok && p.name !== procedure.name).map(p => [p.name, `${p.title || p.name}${p.draft ? " · черновик" : ""}`]));
     childParameterFields(selected, s.parameters || {});
-    help("Можно вкладывать составные процедуры друг в друга. Число повторений: 1–1000 или ${cycles}. Рекурсивные вызовы запрещены; предел — 8 уровней и 10 000 развёрнутых шагов.");
   } else if (op === "read_sensors") {
     field("sensor_names", "Имена датчиков через запятую (пусто — все)", s.names?.join(", ") || "");
     field("samples", "Число измерений, 1–1000", s.samples ?? 1);
@@ -473,11 +1097,19 @@ function number(value, required = true) {
 
 function buildStep() {
   const op = $("step-op").value;
+  if (!op) throw new Error("Выберите действие.");
+  const owner = editing ? findStep(stepKey(editing))?.owner : insertion?.owner;
+  if (!acceptsGroupAction(owner, op, editing)) throw new Error("Для этого блока выберите совместимое действие.");
   const s = { op };
   const value = key => $(`step-${key}`)?.value;
   const numeric = (keys, required = true) => { for (const key of keys) { const n = number(value(key), required); if (n !== undefined) s[key] = n; } };
   if ($("step-title").value.trim()) s.title = $("step-title").value.trim();
   if (["home_valve", "set_valve", "checkpoint", "pump"].includes(op)) { s.name = value("name"); if (!s.name) throw new Error("Выберите узел / укажите имя"); }
+  if (op === "set_valves") {
+    s.positions = Object.fromEntries([...$("step-fields").querySelectorAll("[data-group-valve]")]
+      .filter(input => input.value).map(input => [input.dataset.groupValve, input.value]));
+    if (Object.keys(s.positions).length < 2) throw new Error("Выберите минимум два крана");
+  }
   if (op === "set_valve") { s.position = value("position"); numeric(["feedrate", "acceleration"], false); }
   if (["home", "motors", "require_reference"].includes(op)) { const a = value("axes").split(",").map(v => v.trim()).filter(Boolean); s.axes = a.length ? a : null; if (op === "require_reference" && !a.length) throw new Error("Укажите оси для проверки нулей"); }
   if (op === "motors") s.enabled = value("enabled") === "true";
@@ -525,9 +1157,18 @@ function buildStep() {
     if (!s.procedure) throw new Error("Выберите сохранённую процедуру");
     if (!s.parameters || typeof s.parameters !== "object" || Array.isArray(s.parameters)) throw new Error("Параметры должны быть объектом");
   }
-  if (op === "repeat") {
+  if (op === "repeat" || op === "repeat_inline") {
     numeric(["times"]);
     if (typeof s.times === "number" && (!Number.isInteger(s.times) || s.times < 1 || s.times > 1000)) throw new Error("Число повторений — целое от 1 до 1000");
+  }
+  if (op === "parallel" || op === "repeat_inline") s.steps = editing?.op === op ? editing.steps : [];
+  if (op === "parallel") numeric(["acceleration"], false);
+  if (isRepeat(s)) {
+    if (editing?.op === op && hasRepeatSettings(editing)) {
+      if (op === "repeat" && s.procedure !== editing.procedure) throw new Error("Перед сменой процедуры сбросьте изменения в матрице цикла.");
+      for (const key of ["overrides", "ramps", "source_revision"]) if (editing[key]) s[key] = editing[key];
+    }
+    if (typeof s.times === "number") checkRepeatSettingsCount(s, s.times);
   }
   if (op === "read_sensors") {
     numeric(["samples", "interval_s"]);
@@ -566,10 +1207,14 @@ async function reload() {
 }
 
 async function saveCurrent() {
-  if (editing !== null) throw new Error("Сначала примените или отмените изменение шага");
+  if (pendingStep()) throw new Error("Примените изменения шага и разместите созданные шаги в процедуре.");
+  if (hasStep(procedure.steps, step => step.op === "repeat_inline" && !step.steps?.length)) throw new Error("Добавьте шаги внутрь пустого цикла.");
+  if (hasStep(procedure.steps, step => step.op === "parallel" && (step.steps?.length || 0) < 2)) throw new Error("Добавьте в блок «Одновременно» хотя бы два действия.");
   syncHeader();
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(procedure.name)) throw new Error("Имя файла: до 64 латинских букв, цифр, _ и -; первый символ — буква или цифра");
   const saved = await api.saveProcedure(procedure.name, procedure);
+  savedName = procedure.name;
+  board.remember();
   syncEditor();
   savedText = JSON.stringify(procedure);
   rememberProcedure(procedure.name);
@@ -587,6 +1232,17 @@ async function action(fn) {
 
 function previewReport(report) {
   show(report, `Проверено ${report.steps.length} шагов. Команды на аппарат не отправлялись.`);
+  const header = el("div", undefined, "procedure-tree-heading");
+  const title = el("h3", "Предпросмотр");
+  title.tabIndex = -1;
+  const close = el("button", "К шагам");
+  close.type = "button";
+  close.addEventListener("click", () => {
+    $("proc-feedback").replaceChildren();
+    $("preview-proc").focus();
+  });
+  header.append(title, close);
+  $("proc-feedback").prepend(header);
   const issues = report.execution_issues || [];
   if (report.draft) $("proc-feedback").append(el("p", "Черновик: при запуске проверим готовность и снимем эту отметку после подтверждения запуска."));
   for (const warning of report.session_warnings || []) $("proc-feedback").append(el("p", warning, "hint"));
@@ -600,66 +1256,488 @@ function previewReport(report) {
       .replace("pump is unknown or uncalibrated", "Насос не определён или не откалиброван по объёму")));
     $("proc-feedback").append(el("strong", "Что осталось настроить:"), list);
   } else $("proc-feedback").append(el("p", "Статических ошибок не найдено. Физические позиции проверяются на установке."));
+  const sequenceDetails = el("details");
   const sequence = el("ol");
-  report.steps.forEach((step, index) => {
+  report.steps.slice(0, 60).forEach((step, index) => {
     const item = el("li", `${step.title || opNames[step.op] || step.op}: ${describeStep(step)}`);
     item.append(el("small", report.step_paths?.[index] || "", "hint"));
     sequence.append(item);
   });
-  $("proc-feedback").append(sequence);
+  sequenceDetails.append(el("summary", "Развёрнутые шаги"), sequence);
+  if (report.steps.length > 60) sequenceDetails.append(el("p", "Показаны первые 60 шагов. Полная развёртка в свойствах JSON и экспорта.", "hint"));
+  $("proc-feedback").append(sequenceDetails);
+  title.focus();
 }
 
-$("proc-list").addEventListener("click", event => {
+$("proc-list").addEventListener("click", async event => {
   const button = event.target.closest("button[data-open]");
   if (!button) return;
-  if (!mayReplaceProcedure()) return;
-  action(async () => { setProcedure(await api.procedure(button.dataset.open)); show("Процедура открыта. Изменения применяются после сохранения."); });
+  if (!await mayReplaceProcedure()) return;
+  action(async () => {
+    setProcedure(await api.procedure(button.dataset.open));
+    $("procedure-library-window").hidePopover();
+    $("proc-feedback").replaceChildren();
+    $("proc-title").focus();
+  });
 });
 
-$("proc-steps").addEventListener("click", event => {
+function placementStatus(text, undo = false) {
+  $("step-placement-status").textContent = text;
+  if ($("undo-step-placement")) $("undo-step-placement").hidden = !undo;
+}
+
+function focusStep(step, action = "edit") {
+  const key = stepKey(step);
+  const candidate = [...$("step-tree").querySelectorAll(`button[data-action="${action}"][data-key="${key}"]`)]
+    .find(button => !button.closest("[hidden], details:not([open])") && button.getClientRects().length);
+  if (candidate) candidate.focus();
+  else if (action !== "edit") focusStep(step);
+  else $("create-step").focus();
+}
+
+function discardStepEditor() {
+  const restore = editorReturn;
+  resetStepEditor();
+  updateStepSelection();
+  if (restore) focusStep(restore.step, restore.action);
+  else $("create-step").focus();
+}
+
+function insertStep(step, target = insertion) {
+  const { owner, before, after } = target || {};
+  const group = owner && findStep(stepKey(owner));
+  if (owner && !group) throw new Error("Выберите место добавления ещё раз.");
+  if (!acceptsGroupAction(owner, step.op)) throw new Error("Для этого блока выберите совместимое действие.");
+  const list = owner ? owner.steps : procedure.steps;
+  const anchor = before || after;
+  const anchorIndex = anchor ? list.indexOf(anchor) : -1;
+  if (anchor && anchorIndex === -1) throw new Error("Выберите место добавления ещё раз.");
+  const next = [...list];
+  next.splice(anchor ? anchorIndex + Number(Boolean(after)) : list.length, 0, step);
+  applyOrders([{ list, owner, next }]);
+  if (owner) openGroups.add(owner);
+}
+
+function finishStepEdit(stage = false) {
+  try {
+    const formStep = buildStep();
+    const changed = editing || formStep;
+    let message;
+    if (editing) {
+      editStepInPlace(formStep);
+      message = "Шаг обновлён.";
+    } else if (stage) {
+      drafts.push(formStep);
+      message = "Шаг готов к размещению.";
+    } else {
+      insertStep(formStep);
+      message = "Шаг добавлен.";
+    }
+    lastMove = null;
+    resetStepEditor();
+    renderSteps();
+    placementStatus(message);
+    focusStep(changed, !stage && isGroup(changed) && !changed.steps?.length ? "add-inside" : "edit");
+  } catch (error) { showEditorFeedback(error.message); }
+}
+
+function cancelPlacement(message) {
+  const previous = moving?.step;
+  moving = null;
+  for (const slot of $("step-tree").querySelectorAll("[data-drop-owner]")) {
+    slot.hidden = true;
+    slot.classList.remove("procedure-drop-target");
+  }
+  for (const surface of $("step-tree").querySelectorAll(".procedure-group-hover")) surface.classList.remove("procedure-group-hover");
+  $("step-tree").querySelector(".procedure-moving")?.classList.remove("procedure-moving");
+  $("step-tree").classList.remove("procedure-insertion-active");
+  syncGroupVisibility();
+  if (previous || message) placementStatus(message || "", Boolean(lastMove));
+  if (message && previous) focusStep(previous);
+}
+
+function destination(slot) {
+  const owner = slot.dataset.dropOwner === "root" ? null : findStep(slot.dataset.dropOwner)?.step;
+  if (slot.dataset.dropOwner !== "root" && !owner) return null;
+  const list = owner ? owner.steps : procedure.steps;
+  const index = slot.dataset.dropBefore ? list.findIndex(step => stepKey(step) === slot.dataset.dropBefore) : list.length;
+  return index < 0 ? null : { list, index, owner };
+}
+
+function slotForDrop(target) {
+  const slot = target.closest("[data-drop-owner]");
+  if (slot) return slot;
+  const surface = target.closest(".procedure-group-head, .procedure-group-empty, .procedure-group-tail");
+  const group = surface?.closest("[data-step-key]");
+  if (!group) return null;
+  return group.querySelector(`:scope > .procedure-group-content > [data-drop-owner="${group.dataset.stepKey}"][data-drop-before=""]`);
+}
+
+function startPlacement(location, drag = false) {
+  cancelPlacement();
+  moving = location;
+  $("step-tree").classList.add("procedure-insertion-active");
+  const slots = [...$("step-tree").querySelectorAll("[data-drop-owner]")];
+  for (const slot of slots) {
+    const target = destination(slot);
+    slot.hidden = !target || target.owner === location.step
+      || !acceptsGroupAction(target.owner, location.step.op, location.step)
+      || Boolean(target.owner && hasStep(location.step.steps || [], child => child === target.owner));
+    slot.classList.toggle("procedure-drop-drag", drag);
+  }
+  const item = $("step-tree").querySelector(`[data-step-key="${stepKey(location.step)}"]`);
+  item?.classList.add("procedure-moving");
+  syncGroupVisibility();
+  placementStatus(drag ? "Отпустите шаг на линии вставки." : "Выберите место вставки. Escape отменяет перемещение.");
+  if (!drag) slots.find(slot => !slot.hidden)?.querySelector("button").focus();
+}
+
+function applyOrders(orders) {
+  const matrixUpdates = new Map();
+  for (const { list, owner, next } of orders) {
+    if (owner?.op !== "parallel") continue;
+    const loop = findStep(stepKey(owner))?.owner;
+    if (loop?.op === "repeat_inline") {
+      const state = { ...loop, ...matrixUpdates.get(loop) };
+      matrixUpdates.set(loop, remapParallelMatrixPaths(state, owner, list, next));
+    }
+  }
+  for (const { list, owner, next } of orders) {
+    if (owner?.op === "repeat_inline") {
+      const state = { ...owner, ...matrixUpdates.get(owner) };
+      matrixUpdates.set(owner, remapRepeatMatrixPaths(state, list, next));
+    }
+  }
+  for (const { list, next } of orders) list.splice(0, list.length, ...next);
+  for (const [loop, matrix] of matrixUpdates) {
+    for (const key of ["overrides", "ramps"]) {
+      if (Object.keys(matrix[key] || {}).length) loop[key] = matrix[key];
+      else delete loop[key];
+    }
+  }
+}
+
+function moveStep(source, target) {
+  if (!acceptsGroupAction(target.owner, source.step.op, source.step)) throw new Error("Для этого блока выберите совместимое действие.");
+  if (source.list === target.list) {
+    const next = [...source.list];
+    next.splice(source.index, 1);
+    next.splice(target.index - (target.index > source.index ? 1 : 0), 0, source.step);
+    applyOrders([{ ...source, next }]);
+  } else {
+    const next = [...target.list];
+    next.splice(target.index, 0, source.step);
+    applyOrders([{ ...source, next: source.list.filter(step => step !== source.step) }, { ...target, next }]);
+  }
+}
+
+function placeStep(slot) {
+  if (!moving || slot.hidden || busy || running) return;
+  const source = moving;
+  const target = destination(slot);
+  if (!target) return;
+  finishPlacement(source, target);
+}
+
+function finishPlacement(source, target) {
+  try {
+    moveStep(source, target);
+    lastMove = source;
+    if (target.owner) openGroups.add(target.owner);
+    cancelPlacement();
+    closeMatrix();
+    renderSteps();
+    focusStep(source.step);
+    placementStatus(target.owner ? `«${stepName(source.step)}» добавлен в «${stepName(target.owner)}».` : `«${stepName(source.step)}» размещён.`, true);
+  } catch (error) {
+    cancelPlacement(error.message);
+  }
+}
+
+function editStepInPlace(next) {
+  const location = findStep(stepKey(editing));
+  if (!location) throw new Error("Шаг больше не найден в процедуре.");
+  let loop = location.owner;
+  let address = `${location.index + 1}`;
+  if (loop?.op === "parallel") {
+    const parent = findStep(stepKey(loop));
+    loop = parent?.owner;
+    address = `${(parent?.index ?? 0) + 1}.steps.${address}`;
+  }
+  if (loop?.op === "repeat_inline") {
+    const paths = [...Object.keys(loop.ramps || {}), ...Object.values(loop.overrides || {}).flatMap(Object.keys)];
+    for (const path of paths) {
+      if (!path.startsWith(`${address}.`)) continue;
+      let value = next;
+      for (const segment of path.slice(address.length + 1).split(".")) {
+        const key = Array.isArray(value) ? Number(segment) - 1 : segment;
+        value = value && Object.hasOwn(value, key) ? value[key] : undefined;
+      }
+      if (next.op !== editing.op || value == null) throw new Error("Этот параметр меняется по повторам. Сначала уберите настройку из матрицы цикла.");
+    }
+  }
+  for (const key of Object.keys(editing)) delete editing[key];
+  Object.assign(editing, next);
+}
+
+$("step-tree").addEventListener("click", async event => {
+  if (busy || running) return;
+  const slot = event.target.closest("[data-drop-owner]");
+  if (slot) { placeStep(slot); return; }
   const button = event.target.closest("button[data-action]");
-  if (!button || busy || running) return;
-  const index = Number(button.dataset.index);
+  if (!button) return;
+  const location = findStep(button.dataset.key);
+  if (!location) return;
+  const { step, list, index } = location;
   const what = button.dataset.action;
+  button.closest("details.procedure-step-menu")?.removeAttribute("open");
+  cancelPlacement();
+  if (what === "fold") {
+    if (openGroups.has(step)) openGroups.delete(step); else openGroups.add(step);
+    syncGroupVisibility();
+    return;
+  }
+  if (what === "edit" || what === "cycle") {
+    if (!Object.hasOwn(opNames, step.op)) { show("Для этого действия используйте редактор YAML или JSON."); return; }
+    openStepEditor(step, null, { step, action: what });
+    if (what === "edit" && editing === step && isRepeat(step) && !matrixButton.hidden && !editorDirty) void openRepeatMatrix();
+    return;
+  }
+  if (what === "add-inside") {
+    openStepEditor(null, { owner: step }, { step, action: "add-inside" });
+    return;
+  }
+  if (what === "add-before" || what === "add-after") {
+    openStepEditor(null, { owner: location.owner, [what === "add-before" ? "before" : "after"]: step }, { step, action: "edit" });
+    return;
+  }
+  if (editorDirty) { show("Сначала примените или отмените текущее изменение шага."); return; }
   if (what === "run") {
-    if (!window.confirm(`Выполнить только шаг ${index + 1}?\n\n${describeStep(procedure.steps[index])}\n\nКоманда будет отправлена на подключённый аппарат.`)) return;
+    if (!await confirmAction(`Выполнить шаг ${index + 1} на подключённом аппарате?\n\n${describeStep(step)}`, "Выполнить шаг") || busy || running) return;
     action(async () => { await saveCurrent(); const report = await api.runProcedureStep(procedure.name, index + 1, parseParameters()); show(report, "Шаг завершён. Проверьте фактическое положение на установке."); await refreshStatus(); });
     return;
   }
-  if (what === "edit") {
-    const step = procedure.steps[index];
-    if (!(step.op in opNames)) { show("Для этого действия используйте JSON в разделе разработчика."); return; }
-    editing = index;
-    $("step-title").value = step.title || "";
-    $("step-op").value = step.op;
-    renderStepFields(step);
-    $("step-builder-title").textContent = `Изменить шаг ${index + 1}`;
-    $("add-step").textContent = "Применить изменение";
-    $("cancel-step-edit").hidden = false;
-    $("step-builder-title").scrollIntoView({ behavior: "smooth", block: "center" });
-    renderSteps(); return;
+  if (what === "move") { startPlacement(location); return; }
+  if (what === "place-root") {
+    finishPlacement(location, { list: procedure.steps, owner: null, index: procedure.steps.length });
+    return;
   }
-  if (editing !== null) { show("Сначала примените или отмените изменение шага."); return; }
-  if (what === "copy") procedure.steps.splice(index + 1, 0, structuredClone(procedure.steps[index]));
-  if (what === "remove") procedure.steps.splice(index, 1);
-  if (what === "up" && index > 0) [procedure.steps[index - 1], procedure.steps[index]] = [procedure.steps[index], procedure.steps[index - 1]];
-  if (what === "down" && index < procedure.steps.length - 1) [procedure.steps[index + 1], procedure.steps[index]] = [procedure.steps[index], procedure.steps[index + 1]];
-  renderSteps();
+  try {
+    if (what === "group-next") {
+      const following = list[index + 1];
+      if (!parallelActions.has(step.op) || !acceptsGroupAction({ op: "parallel", steps: [step] }, following?.op)) return;
+      const group = { op: "parallel", steps: [step, following] };
+      const next = [...list];
+      next.splice(index, 2, group);
+      applyOrders([{ ...location, next }]);
+      lastMove = null;
+      placementStatus("");
+      openStepEditor(group);
+      return;
+    }
+    if (what === "copy") drafts.push(structuredClone(step));
+    if (what === "remove") {
+      applyOrders([{ ...location, next: list.filter(item => item !== step) }]);
+      if (editing === step || hasStep(step.steps || [], child => child === editing)) resetStepEditor();
+    }
+    lastMove = null;
+    closeMatrix();
+    renderSteps();
+    placementStatus(what === "copy" ? "Копия готова к размещению." : "");
+  } catch (error) { placementStatus(error.message); }
 });
 
-$("add-step").addEventListener("click", () => {
-  try {
-    const step = buildStep();
-    if (editing === null) procedure.steps.push(step); else procedure.steps[editing] = step;
-    resetStepEditor(); renderSteps(); show("Шаг применён. Сохраните процедуру.");
-  } catch (error) { show(error.message); }
+$("step-tree").addEventListener("dragstart", event => {
+  const button = event.target.closest("button[data-action='edit']");
+  if (!button) return;
+  if (busy || running || editorDirty) { event.preventDefault(); return; }
+  const location = findStep(button.dataset.key);
+  if (!location) { event.preventDefault(); return; }
+  event.dataTransfer.setData("text/plain", button.dataset.key);
+  event.dataTransfer.effectAllowed = "move";
+  startPlacement(location, true);
 });
-$("cancel-step-edit").addEventListener("click", () => { resetStepEditor(); renderSteps(); });
-$("step-op").addEventListener("change", () => renderStepFields());
+$("step-tree").addEventListener("dragover", event => {
+  const slot = slotForDrop(event.target);
+  if (!moving || !slot || slot.hidden) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  slot.classList.add("procedure-drop-target");
+  const surface = event.target.closest(".procedure-group-empty, .procedure-group-tail");
+  if (surface) surface.classList.add("procedure-group-hover");
+});
+$("step-tree").addEventListener("dragleave", event => {
+  const slot = slotForDrop(event.target);
+  if (slot && slot !== (event.relatedTarget instanceof Element ? slotForDrop(event.relatedTarget) : null)) slot.classList.remove("procedure-drop-target");
+  const surface = event.target.closest(".procedure-group-empty, .procedure-group-tail");
+  if (surface && !surface.contains(event.relatedTarget)) surface.classList.remove("procedure-group-hover");
+});
+$("step-tree").addEventListener("drop", event => {
+  const slot = slotForDrop(event.target);
+  if (!moving || !slot || slot.hidden) return;
+  event.preventDefault();
+  placeStep(slot);
+});
+$("step-tree").addEventListener("dragend", () => { if (moving) cancelPlacement("Перемещение отменено."); });
+$("step-tree").addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (moving) {
+    event.preventDefault();
+    cancelPlacement("Перемещение отменено.");
+  } else if (!$("loop-matrix").hidden) {
+    event.preventDefault();
+    closeMatrixAndFocus();
+  } else if ($("step-editor").contains(event.target) && !$("step-editor").hidden) {
+    event.preventDefault();
+    if (editorDirty) showEditorFeedback("Примените изменения или нажмите «Отменить».");
+    else discardStepEditor();
+  }
+});
+
+$("undo-step-placement")?.addEventListener("click", () => {
+  if (!lastMove || editorDirty || busy || running) return;
+  const current = findStep(stepKey(lastMove.step));
+  if (!current) return;
+  try {
+    const target = { ...lastMove, index: lastMove.index + (current.list === lastMove.list && current.index < lastMove.index ? 1 : 0) };
+    moveStep(current, target);
+    if (target.owner) openGroups.add(target.owner);
+    lastMove = null;
+    closeMatrix();
+    renderSteps();
+    focusStep(current.step);
+    placementStatus("Перемещение отменено.");
+  } catch (error) { placementStatus(error.message); }
+});
+
+$("create-step").addEventListener("click", () => { cancelPlacement(); openStepEditor(); });
+$("create-parallel-block").addEventListener("click", () => {
+  if (busy || running) return;
+  if (editorDirty) { showEditorFeedback("Сначала примените или отмените текущее изменение шага."); return; }
+  cancelPlacement();
+  const group = { op: "parallel", steps: [] };
+  insertStep(group, { owner: null });
+  lastMove = null;
+  placementStatus("");
+  openStepEditor(null, { owner: group }, { step: group, action: "add-inside" });
+});
+try { $("procedure-layout-mode").value = ["compact", "tree", "canvas"].find(mode => mode === localStorage.getItem("flowengine.procedureView")) || "canvas"; } catch (_) { }
+$("procedure-layout-mode").addEventListener("change", () => {
+  try { localStorage.setItem("flowengine.procedureView", $("procedure-layout-mode").value); } catch (_) { }
+  syncGroupVisibility();
+});
+$("step-editor").addEventListener("input", event => {
+  if (event.target.id === "step-run-times") return;
+  editorDirty = true;
+  showEditorFeedback();
+  closeMatrix();
+  updateButtons();
+});
+$("add-step").addEventListener("click", () => finishStepEdit());
+$("stage-step").addEventListener("click", () => finishStepEdit(true));
+function closeMatrixAndFocus() {
+  closeMatrix();
+  matrixButton.focus();
+}
+
+function renderMatrixNotice(container, message) {
+  const heading = el("h3", "Параметры по повторам");
+  const back = el("button", "К настройкам цикла");
+  back.type = "button";
+  back.addEventListener("click", closeMatrixAndFocus);
+  container.replaceChildren(heading, el("p", message), back);
+}
+
+async function openRepeatMatrix() {
+  if (editorDirty) { show("Сначала примените параметры цикла."); return; }
+  if (!isRepeat(editing) || busy || running) return;
+  const step = editing;
+  const token = ++matrixLoad;
+  const container = $("loop-matrix");
+  container.hidden = false;
+  container.tabIndex = -1;
+  container.focus();
+  try {
+    let parameters = parseParameters();
+    let matrixStep = step;
+    let onChange = syncEditor;
+    if (step.op === "repeat") {
+      renderMatrixNotice(container, "Загружаем шаги цикла…");
+      const source = await request(`/api/procedures/${encodeURIComponent(step.procedure)}/matrix-source`);
+      if (token !== matrixLoad || editing !== step) return;
+      if (step.source_revision !== source.revision && hasRepeatSettings(step)) {
+        renderMatrixNotice(container, "Исходная процедура изменилась. Сбросьте прежние правки, чтобы настроить текущие шаги.");
+        const reset = el("button", "Сбросить правки повторов");
+        reset.type = "button";
+        reset.addEventListener("click", async () => {
+          if (busy || running || !await confirmAction("Удалить значения и правила, заданные по повторам этого цикла?", "Сбросить") || busy || running) return;
+          for (const key of ["overrides", "ramps", "source_revision"]) delete step[key];
+          syncEditor();
+          void openRepeatMatrix();
+        });
+        container.append(reset);
+        return;
+      }
+      const times = resolveParameter(step.times, parameters);
+      const childParameters = Object.fromEntries(Object.entries(source.parameters || {}).map(([name, definition]) => [
+        name, Object.hasOwn(step.parameters || {}, name) ? resolveParameter(step.parameters[name], parameters) : definition.default,
+      ]));
+      parameters = childParameters;
+      matrixStep = { times, steps: source.steps, overrides: step.overrides || {}, ramps: step.ramps || {} };
+      onChange = () => {
+        for (const key of ["overrides", "ramps"]) {
+          if (Object.keys(matrixStep[key] || {}).length) step[key] = matrixStep[key];
+          else delete step[key];
+        }
+        if (hasRepeatSettings(step)) step.source_revision = source.revision;
+        else delete step.source_revision;
+        syncEditor();
+      };
+    }
+    renderRepeatMatrix(container, matrixStep, {
+      parameters,
+      unitForField: (owner, parts, values) => {
+        const axis = resolveParameter(owner.axis, values);
+        if (parts[0] === "feedrate") return owner.op === "set_valve" ? "ед/мин" : speedUnit(axis, resolveParameter(owner.speed_units, values));
+        if (parts[0] === "axes" && parts.at(-1) === "feedrate") return speedUnit(parts[1], resolveParameter(owner.axes[parts[1]].speed_units, values));
+        if (parts[0] === "acceleration") return axisUnit(axis) + "/с²";
+        if (parts[0] === "axis_feedrates") return speedUnit(parts[1], owner.speed_units);
+        if (["by", "to"].includes(parts[0])) return owner.units === "steps" ? "STEP" : axisUnit(axis);
+        return "";
+      },
+      describeStep: step => step.title || opNames[step.op] || step.op,
+      onClose: closeMatrixAndFocus,
+      onChange,
+      isLocked: () => busy || running,
+    });
+    (container.querySelector(".repeat-matrix-toolbar input") || container.querySelector("button"))?.focus();
+  } catch (error) {
+    if (token === matrixLoad) renderMatrixNotice(container, error.message);
+  }
+}
+
+matrixButton.addEventListener("click", openRepeatMatrix);
+$("cancel-step-edit").addEventListener("click", () => {
+  discardStepEditor();
+});
+$("step-op").addEventListener("change", () => {
+  renderStepFields();
+  editorDirty = Boolean(editing || $("step-op").value);
+  showEditorFeedback();
+  updateButtons();
+});
 $("proc-draft").addEventListener("change", syncEditor);
-$("new-proc").addEventListener("click", () => { if (!mayReplaceProcedure()) return; const p = emptyProcedure(); let i = 1; while (knownProcedures.some(v => v.name === p.name)) p.name = `new_procedure_${i++}`; setProcedure(p, false); show("Новый черновик. Задайте имя и добавьте действия."); });
+$("new-proc").addEventListener("click", async () => {
+  if (!await mayReplaceProcedure()) return;
+  const draft = emptyProcedure();
+  let index = 1;
+  while (knownProcedures.some(item => item.name === draft.name)) draft.name = `new_procedure_${index++}`;
+  setProcedure(draft, false);
+  $("proc-feedback").replaceChildren();
+  $("proc-title").focus();
+});
 $("copy-proc").addEventListener("click", () => {
-  if (editing !== null) { show("Сначала примените или отмените изменение шага."); return; }
+  if (pendingStep()) { show("Примените изменения шага и разместите созданные шаги в процедуре."); return; }
   syncHeader(); const p = structuredClone(procedure); const base = p.name.slice(0, 52); let i = 1;
   do { p.name = `${base}_copy_${i++}`; } while (knownProcedures.some(v => v.name === p.name));
   p.title = `${p.title || procedure.name} — копия`; p.draft = true; setProcedure(p, false); show("Копия создана в редакторе. Сохраните её с новым именем.");
@@ -674,7 +1752,7 @@ $("save-run-defaults").addEventListener("click", () => action(async () => {
   await saveCurrent();
   show("Параметры сохранены как значения по умолчанию.");
 }));
-$("preview-proc").addEventListener("click", () => action(async () => { await saveCurrent(); previewReport(await api.previewProcedure(procedure.name, parseParameters())); }));
+$("preview-proc").addEventListener("click", () => action(async () => { await saveCurrent(); previewReport(await api.previewProcedure(procedure.name, parseParameters(), $("proc-park-after").checked)); }));
 $("reload-procs").addEventListener("click", () => action(reload));
 $("apply-json").addEventListener("click", () => { try { setProcedure(JSON.parse($("proc-detail").value), false); show("JSON применён в редакторе. Сохраните для проверки формата."); } catch (error) { show(error.message); } });
 $("export-proc").addEventListener("click", () => {
@@ -685,25 +1763,47 @@ $("export-proc").addEventListener("click", () => {
 $("run-proc").addEventListener("click", () => {
   action(async () => {
     await saveCurrent();
-    const report = await api.previewProcedure(procedure.name, parseParameters());
-    if (report.execution_issues.length || report.readiness_issues?.length) { previewReport(report); return; }
+    const parkAfter = $("proc-park-after").checked;
+    $("proc-action-status").textContent = "";
+    const report = await api.previewProcedure(procedure.name, parseParameters(), parkAfter);
+    if (report.execution_issues.length || report.readiness_issues?.length) {
+      $("proc-action-status").textContent = (report.execution_issues[0] || report.readiness_issues[0]);
+      previewReport(report);
+      return;
+    }
     const state = await api.state();
     if (state.state !== "connected_idle") { show(`Аппарат занят или не подключён: ${state.detail || state.state}`); return; }
-    if (!window.confirm(`Запустить «${procedure.title || procedure.name}» на ${state.transport === "mock" ? "симуляторе" : "подключённом аппарате"}?${procedure.draft ? "\nПроверка пройдена, отметка черновика будет снята." : ""}${report.session_warnings?.length ? "\n\n" + report.session_warnings.join("\n") : ""}`)) return;
     if (procedure.draft) { $("proc-draft").checked = false; await saveCurrent(); }
-    show(await api.runProcedure(procedure.name, parseParameters()), "Процедура запущена."); await refreshStatus();
+    show(await api.runProcedure(procedure.name, parseParameters(), parkAfter), "Процедура запущена."); await refreshStatus();
   });
 });
 $("abort-proc").addEventListener("click", async () => {
-  try { show(await api.abortProcedure(), "Процедура остановлена. Привязка координат потеряна."); await refreshStatus(); }
-  catch (error) { show(error.message); }
+  stopPending = true;
+  updateButtons();
+  const status = $("proc-action-status");
+  status.textContent = "Отправляем остановку…";
+  try {
+    const result = await api.abortProcedure();
+    status.textContent = result.stop_sent
+      ? "M410 отправлен. Проверьте остановку установки. Перед продолжением восстановите привязку."
+      : "M410 не отправлен. Остановите установку физически.";
+    await refreshStatus();
+  } catch {
+    status.textContent = "Нет подтверждения отправки. Остановите установку физически.";
+  } finally {
+    stopPending = false;
+    updateButtons();
+  }
 });
 
 async function refreshStatus() {
   try {
+    const wasRunning = running;
     activeStatus = await api.procedureStatus(); running = activeStatus.running;
-    $("proc-status").textContent = activeStatus.error ? `Ошибка: ${activeStatus.error}` : running ? `Выполняется ${activeStatus.name}: ${activeStatus.step_path || activeStatus.step}` : activeStatus.name ? `Завершено: ${activeStatus.name}` : "Нет запущенной процедуры";
-    updateButtons();
+    const activeStep = String(activeStatus.step_path || activeStatus.step || "").replace(/\brepeat (\d+)\/(\d+)\b/g, "повтор $1 из $2");
+    const status = activeStatus.error ? `Ошибка: ${activeStatus.error}` : running ? `Выполняется ${activeStatus.name} · ${activeStep}` : activeStatus.name ? `Завершено: ${activeStatus.name}${activeStatus.results?.some(step => step.op === "park") ? " · узлы припаркованы" : ""}` : "";
+    if ($("proc-status").textContent !== status) $("proc-status").textContent = status;
+    if (wasRunning !== running) updateButtons();
   } catch { $("proc-status").textContent = "Нет связи с сервером"; }
 }
 

@@ -108,7 +108,11 @@ async def seek_switch(
 
     # mock выполняет ход мгновенно, поэтому используем короткие шаги
     if queue.transport_name == "mock":
-        step = max(0.25, min(2.0, feedrate * max(poll_interval_s, 0.04) / 60.0 * 2.0))
+        if poll_interval_s < .04 and steps_per_unit:
+            # точный подход в тесте X/Y: разрешение не грубее нескольких шагов
+            step = max(1, round(feedrate * poll_interval_s / 60.0 * steps_per_unit)) / steps_per_unit
+        else:
+            step = max(.25, min(2.0, feedrate * poll_interval_s / 30.0))
         await queue.send("G90", timeout=diagnostics_timeout)
         while True:
             reason = stop_reason() if stop_reason else None

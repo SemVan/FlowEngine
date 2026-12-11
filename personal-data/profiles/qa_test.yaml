@@ -9,7 +9,7 @@ device_map:
     steps_per_unit: 80.0
     units: mm
     travel: null
-    home_direction: min
+    home_direction: max
     homing_strategy: endstop
     feedrate_default: 1030.0
     feedrate_max: 1200.0
@@ -19,6 +19,12 @@ device_map:
     endstop_inverted: false
     notes: 'Prototype name: Насос сэмплера; logical X, physical DRIVER0.'
     driver_current_max_ma: null
+    driver_run_current_ma: null
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      speed_factor: {value: null, unit: "1", status: unset}
+      acceleration_factor: {value: null, unit: "1", status: unset}
+      backlash: {value: null, unit: mm, status: unset}
     axis_calibration:
       channel: x_min
       motor:
@@ -35,7 +41,7 @@ device_map:
       seek_feedrate: 1030.0
       latch_feedrate: 120.0
       backoff_mm: 2.0
-      home_side: motor
+      home_side: far
       recorded_at: '2026-10-27T14:33:05.951934+00:00'
       measurement_source: marlin_count
       source: parallel_endstops
@@ -45,7 +51,7 @@ device_map:
     steps_per_unit: 80.0
     units: mm
     travel: null
-    home_direction: max
+    home_direction: min
     homing_strategy: endstop
     feedrate_default: 1200.0
     feedrate_max: 1200.0
@@ -56,6 +62,12 @@ device_map:
     notes: 'Prototype name: Насос шифа; logical Y, physical DRIVER1. Prototype requested
       2000 but firmware M203 caps it at 1200 mm/min.'
     driver_current_max_ma: null
+    driver_run_current_ma: null
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      speed_factor: {value: null, unit: "1", status: unset}
+      acceleration_factor: {value: null, unit: "1", status: unset}
+      backlash: {value: null, unit: mm, status: unset}
     axis_calibration:
       channel: y_min
       motor:
@@ -71,8 +83,8 @@ device_map:
       travel_steps: 30525.0
       seek_feedrate: 1200.0
       latch_feedrate: 120.0
-      backoff_mm: 2.0
-      home_side: motor
+      backoff_mm: 5.0
+      home_side: far
       recorded_at: '2026-10-27T14:34:47.114144+00:00'
       measurement_source: marlin_count
       source: parallel_endstops
@@ -92,6 +104,12 @@ device_map:
     endstop_inverted: false
     notes: Logical A, physical DRIVER3 / E0 socket.
     driver_current_max_ma: null
+    driver_run_current_ma: null
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      speed_factor: {value: null, unit: "1", status: unset}
+      acceleration_factor: {value: null, unit: "1", status: unset}
+      backlash: {value: null, unit: mm, status: unset}
     axis_calibration: null
   - marlin_axis: B
     name: sheath_valve_axis
@@ -109,6 +127,12 @@ device_map:
     endstop_inverted: false
     notes: Logical B, physical DRIVER4 / E1 socket.
     driver_current_max_ma: null
+    driver_run_current_ma: null
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      speed_factor: {value: null, unit: "1", status: unset}
+      acceleration_factor: {value: null, unit: "1", status: unset}
+      backlash: {value: null, unit: mm, status: unset}
     axis_calibration: null
   - marlin_axis: C
     name: sample_valve_axis
@@ -126,6 +150,12 @@ device_map:
     endstop_inverted: false
     notes: Logical C, physical DRIVER5 / E2 socket.
     driver_current_max_ma: null
+    driver_run_current_ma: null
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      speed_factor: {value: null, unit: "1", status: unset}
+      acceleration_factor: {value: null, unit: "1", status: unset}
+      backlash: {value: null, unit: mm, status: unset}
     axis_calibration: null
   - marlin_axis: U
     name: wash_peristaltic
@@ -143,6 +173,12 @@ device_map:
     endstop_inverted: false
     notes: Logical U, physical DRIVER6 / E3 socket. Travel and volume require calibration.
     driver_current_max_ma: null
+    driver_run_current_ma: null
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      speed_factor: {value: null, unit: "1", status: unset}
+      acceleration_factor: {value: null, unit: "1", status: unset}
+      backlash: {value: null, unit: mm, status: unset}
     axis_calibration: null
   valves:
   - name: wash_valve
@@ -163,6 +199,9 @@ device_map:
     pull_off: 0.5
     home_timeout_s: null
     calibrated: true
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      torque_factor: {value: null, unit: "1", status: unset}
   - name: sheath_valve
     axis: B
     position_a: 5.0
@@ -180,6 +219,9 @@ device_map:
     pull_off: 0.5
     home_timeout_s: null
     calibrated: true
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      torque_factor: {value: null, unit: "1", status: unset}
   - name: sample_valve
     axis: C
     position_a: 11.7125
@@ -197,6 +239,9 @@ device_map:
     pull_off: 0.5
     home_timeout_s: null
     calibrated: true
+    coefficients:
+      load_factor: {value: null, unit: "1", status: unset}
+      torque_factor: {value: null, unit: "1", status: unset}
   shared_valve_endstop:
     channel: z_min
   pumps:
@@ -210,16 +255,22 @@ device_map:
     calibrated: false
     calibration_notes: ''
     allowed_routes: {}
+    coefficients:
+      flow_factor: {value: null, unit: "1", status: unset}
+      volume_factor: {value: null, unit: "1", status: unset}
   - name: sheath_pump
     axis: Y
     kind: syringe
     volume_per_unit_ul: 1.0
     syringe_volume_ul: null
     has_encoder: false
-    dispense_direction: 1
+    dispense_direction: -1
     calibrated: false
     calibration_notes: ''
     allowed_routes: {}
+    coefficients:
+      flow_factor: {value: null, unit: "1", status: unset}
+      volume_factor: {value: null, unit: "1", status: unset}
   - name: wash_pump
     axis: U
     kind: peristaltic
@@ -230,13 +281,17 @@ device_map:
     calibrated: false
     calibration_notes: ''
     allowed_routes: {}
+    coefficients:
+      flow_factor: {value: null, unit: "1", status: unset}
+      volume_factor: {value: null, unit: "1", status: unset}
   autosampler: null
   endstop_inputs: []
   analog_inputs: []
   parking:
+    home_on_start: true
     positions:
-      X: 2.0
-      Y: 379.56
+      X: 168.89
+      Y: 5.0
       A: 179.3375
       B: 5.0
       C: 11.7125

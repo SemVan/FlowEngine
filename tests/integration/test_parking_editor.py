@@ -12,7 +12,7 @@ from flowengine.config_store import find_saved, load_yaml, save_yaml
 from flowengine.parking_store import read_receipt, receipt_path
 from flowengine.schemas import ConfigurationProfile, RuntimeParams
 from flowengine.schemas.device import DeviceMap
-from tests.test_syringe_group_home import pair_map
+from tests.test_syringe_group_home import PairController, pair_map
 
 
 @pytest.fixture
@@ -46,7 +46,11 @@ def test_park_releases_then_next_process_restores_without_home_or_confirmation(c
         assert not any(ctx.motion.homed.values())
         assert read_receipt(ctx)["positions"] == {"X": 5, "Y": 15}
         assert any(c.startswith("M18") for c in ctx.transport.commands)
-    with TestClient(app_for(configured)) as client:
+    data = configured.model_dump()
+    data["device_map"]["parking"]["home_on_start"] = True
+    auto_profile = ConfigurationProfile.model_validate(data)
+    save_yaml("profiles", auto_profile.name, auto_profile)
+    with TestClient(app_for(auto_profile)) as client:
         ctx = client.app.state.ctx
         assert all(ctx.motion.homed.values())
         assert ctx.motion.positions == {"X": 5, "Y": 15}
@@ -54,6 +58,142 @@ def test_park_releases_then_next_process_restores_without_home_or_confirmation(c
         assert any(c.startswith("G92 ") for c in ctx.transport.commands)
         assert not any(c.startswith(("G1 ", "G28")) for c in ctx.transport.commands)
         assert read_receipt(ctx) is None
+
+
+@pytest.mark.parametrize("pressed", [False, True])
+def test_unparked_start_prepares_syringes_once(configured, monkeypatch, pressed):
+    import flowengine.app as server
+
+    controller = PairController()
+    if pressed:
+        controller.physical["X"] = 0
+    monkeypatch.setattr(server, "_build_transport", lambda *args: controller)
+    data = configured.model_dump()
+    data["device_map"]["parking"]["home_on_start"] = True
+    profile = ConfigurationProfile.model_validate(data)
+    save_yaml("profiles", profile.name, profile)
+
+    with TestClient(app_for(profile)) as client:
+        ctx = client.app.state.ctx
+
+        async def wait_until_ready():
+            for _ in range(200):
+                if ctx.state.state.value in {"connected_idle", "errored"}:
+                    return
+                await asyncio.sleep(.02)
+            raise AssertionError("Startup HOME did not finish")
+
+        client.portal.call(wait_until_ready)
+        state = client.get("/api/state").json()
+        assert state["state"] == "connected_idle", state
+        if pressed:
+            assert "Автоподготовка остановлена" in state["detail"]
+            assert not any(state["homed"].values())
+            assert not any(command.startswith("G1 ") for command in controller.commands)
+        else:
+            assert state["positions"] == {"X": 5, "Y": 15}
+            assert all(state["homed"].values())
+            assert client.get("/api/session/parking").json()["reference_source"] == "startup_home"
+
+
+def test_unparked_start_homes_valves_and_sets_working_positions(configured, monkeypatch):
+    import flowengine.app as server
+    from flowengine.transport import MockTransport
+    from tests.test_valves import valve_map
+
+    controller = MockTransport(latency_s=0, valve_homes=dict.fromkeys("ABC", 1))
+    monkeypatch.setattr(server, "_build_transport", lambda *args: controller)
+    data = valve_map().model_dump()
+    data["parking"] = {"home_on_start": True, "positions": dict.fromkeys("ABC", -1)}
+    profile = configured.model_copy(update={"device_map": DeviceMap.model_validate(data)})
+    save_yaml("profiles", profile.name, profile)
+
+    with TestClient(app_for(profile)) as client:
+        ctx = client.app.state.ctx
+
+        async def wait_until_ready():
+            for _ in range(200):
+                if ctx.state.state.value in {"connected_idle", "errored"}:
+                    return
+                await asyncio.sleep(.02)
+            raise AssertionError("Startup HOME did not finish")
+
+        client.portal.call(wait_until_ready)
+        state = client.get("/api/state").json()
+        assert state["state"] == "connected_idle", state
+        assert all(state["homed"].values())
+        assert state["positions"] == dict.fromkeys("ABC", -1)
+        assert all(item["current"] == "A" for item in client.get("/api/valves").json()["valves"])
+        move_axes = [command.split()[1][0] for command in controller.commands if command.startswith("G1 ")]
+        assert list(dict.fromkeys(move_axes)) == list("ABC")
+        assert move_axes == sorted(move_axes)
+
+
+def test_startup_current_and_motion_configuration_preserve_parked_receipt(configured):
+    data = configured.model_dump(mode="json")
+    data["device_map"]["axes"][0].update(driver_run_current_ma=450, driver_current_max_ma=500)
+    data["device_map"]["axes"][1].update(driver_run_current_ma=650, driver_current_max_ma=700)
+    data["runtime"]["motion"]["configure_firmware"] = True
+    profile = ConfigurationProfile.model_validate(data)
+    save_yaml("profiles", profile.name, profile)
+    with TestClient(app_for(profile)) as client:
+        ctx = client.app.state.ctx
+        assert ctx.transport.driver_current_ma["X"] == 450
+        assert ctx.transport.driver_current_ma["Y"] == 600
+        assert client.get("/api/diagnostics/currents").status_code == 200
+        establish(ctx)
+        assert client.post("/api/session/park").status_code == 200
+    with TestClient(app_for(profile)) as client:
+        ctx = client.app.state.ctx
+        assert all(ctx.motion.homed.values())
+        assert "M906 X450" in ctx.transport.commands
+        assert not any(c == "M500" or c.startswith("G1 ") for c in ctx.transport.commands)
+
+
+@pytest.mark.parametrize("stop_url", ["/api/stop", "/api/procedures/abort"])
+def test_both_stop_buttons_abort_procedure_before_later_moves(configured, stop_url):
+    with TestClient(app_for(configured)) as client:
+        ctx = client.app.state.ctx
+        establish(ctx)
+        procedure = {"name": "stoppable", "steps": [
+            {"op": "dwell", "seconds": 10},
+            {"op": "move_multi", "axes": {"X": 1, "Y": 1}, "relative": True},
+        ]}
+        assert client.put("/api/procedures/stoppable", json=procedure).status_code == 200
+        assert client.post("/api/procedures/stoppable/run?park_after=true", json={}).status_code == 200
+        response = client.post(stop_url)
+        assert response.status_code == 200, response.text
+        assert response.json()["stop_sent"]
+        assert not response.json()["physical_stop_confirmed"]
+        assert ctx.queue.faulted and not any(ctx.motion.homed.values())
+        assert "M410" in ctx.transport.commands
+        assert read_receipt(ctx) is None
+        assert not any(c.startswith("G1 ") for c in ctx.transport.commands)
+
+
+def test_successful_procedure_returns_to_parking_only_at_end(configured):
+    with TestClient(app_for(configured)) as client:
+        ctx = client.app.state.ctx
+        establish(ctx)
+        procedure = {"name": "return_to_parking", "steps": [
+            {"op": "move_multi", "axes": {"X": 1, "Y": 1}, "relative": True},
+        ]}
+        assert client.put("/api/procedures/return_to_parking", json=procedure).status_code == 200
+        response = client.post("/api/procedures/return_to_parking/run?park_after=true", json={})
+        assert response.status_code == 200, response.text
+
+        async def done():
+            for _ in range(200):
+                if not ctx.runner.status["running"]:
+                    return
+                await asyncio.sleep(.01)
+            raise AssertionError("procedure did not finish")
+
+        client.portal.call(done)
+        assert ctx.runner.status["error"] is None
+        assert ctx.runner.status["results"][-1]["op"] == "park"
+        assert read_receipt(ctx)["positions"] == {"X": 5, "Y": 15}
+        assert not any(ctx.motion.homed.values())
 
 
 def test_run_after_park_restores_once_and_repeated_cycles_keep_references(configured):
@@ -121,6 +261,37 @@ def test_failed_parking_does_not_write_receipt(configured, monkeypatch):
         assert not any(ctx.motion.homed.values())
 
 
+def test_parking_with_active_endstop_refuses_automatic_reference(configured):
+    with TestClient(app_for(configured)) as client:
+        ctx = client.app.state.ctx
+        establish(ctx)
+        assert client.post("/api/session/park").status_code == 200
+        ctx.transport._positions["X"] = 0
+        ctx.transport._homed["X"] = True
+        before = len(ctx.transport.commands)
+        result = client.post("/api/session/start")
+        assert result.status_code == 200
+        assert not result.json()["restored"]
+        assert "концевик" in result.json()["reason"]
+        assert ctx.transport.commands[before:] == ["M119"]
+        assert not any(ctx.motion.homed.values())
+        assert read_receipt(ctx) is None
+
+
+def test_home_offset_updates_saved_calibration_without_motion(configured):
+    with TestClient(app_for(configured)) as client:
+        ctx = client.app.state.ctx
+        before = list(ctx.transport.commands)
+        response = client.put("/api/session/home-offset/X", json={"distance": 1.25})
+        assert response.status_code == 200, response.text
+        saved = load_yaml(find_saved("profiles", configured.name), ConfigurationProfile)
+        assert saved.device_map == ctx.device_map
+        cal = configured.device_map.axis("X").axis_calibration
+        assert saved.device_map.axis("X").axis_calibration == cal.model_copy(update={"backoff_mm": 1.25})
+        assert saved.device_map.parking == configured.device_map.parking
+        assert ctx.transport.commands == before
+
+
 def test_capture_saves_actual_positions_without_motion_and_applies_to_session(configured):
     with TestClient(app_for(configured)) as client:
         ctx = client.app.state.ctx
@@ -163,6 +334,53 @@ def test_yaml_editor_keeps_comments_nulls_and_history_and_detects_conflicts(conf
         save_yaml("profiles", saved.name, saved)
         assert "# скорость для инженера" in path.read_text(encoding="utf-8")
         assert len(load_yaml(path, ConfigurationProfile).commissioning) == 2
+
+
+def test_yaml_file_manager_creates_moves_and_preserves_nested_files(configured):
+    with TestClient(app_for(configured)) as client:
+        ctx = client.app.state.ctx
+        before = list(ctx.transport.commands)
+        base = "/api/config/files"
+        assert client.post(f"{base}/procedures/folder", json={"folder": "Bench/Check"}).status_code == 200
+        assert client.post(f"{base}/procedures/folder", json={"folder": "../escape"}).status_code == 400
+        folders = client.get(f"{base}/procedures").json()
+        assert "Bench/Check" in folders["folders"]
+        response = client.post(f"{base}/procedures/create", json={
+            "folder": "Bench/Check", "name": "nested_bench",
+            "text": '# operator note\nname: template\nsteps:\n- op: dwell\n  seconds: 1\n',
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["file"] == "Bench/Check/nested_bench.yaml"
+        assert client.get("/api/procedures/nested_bench").status_code == 200
+        entry = next(item for item in client.get("/api/procedures").json() if item.get("name") == "nested_bench")
+        assert entry["file"] == "Bench/Check/nested_bench.yaml"
+        assert client.post(f"{base}/procedures/move", json={"name": "nested_bench", "folder": "Bench"}).status_code == 200
+        source = client.get("/api/config/text/procedures/nested_bench").json()
+        assert source["file"] == "Bench/nested_bench.yaml"
+        assert "# operator note" in source["text"]
+        assert client.put("/api/config/text/procedures/nested_bench", json={
+            "text": source["text"].replace("seconds: 1", "seconds: 2"), "revision": source["revision"],
+        }).status_code == 200
+        assert find_saved("procedures", "nested_bench").parent.name == "Bench"
+        assert ctx.transport.commands == before
+
+
+def test_profile_moved_outside_ui_is_loaded_and_saved_in_place(configured):
+    original = find_saved("profiles", configured.name)
+    folder = original.parent / "Calibration" / "Bench"
+    folder.mkdir(parents=True)
+    relocated = original.rename(folder / original.name)
+    with TestClient(app_for(configured)) as client:
+        url = f"/api/config/profiles/{configured.name}"
+        profile = client.get(url).json()
+        assert profile["name"] == configured.name
+        profile["description"] = "updated in place"
+        assert client.put(url, json=profile).status_code == 200
+        assert not original.exists()
+        assert load_yaml(relocated, ConfigurationProfile).description == "updated in place"
+        original.write_text(relocated.read_text(encoding="utf-8"), encoding="utf-8")
+        assert client.put(url, json=profile).status_code == 400
+        assert client.get(url).status_code == 404
 
 
 def test_yaml_apply_speeds_and_parking_preserves_references_without_serial_writes(configured):

@@ -283,12 +283,12 @@ async def cancel_home(ctx: AppContext = Depends(get_ctx)):
 async def stop(ctx: AppContext = Depends(get_ctx)):
     # сначала отправляем Stop, потом ждём отмены задач
     try:
-        await ctx.sender.abort()
+        sent = await ctx.sender.abort(release_all=True)
     finally:
-        await ctx.runner.abort()
+        ctx.runner.request_abort()
         await ctx.state.transition(
             State.ERRORED,
             detail="stop requested; physical stop unverified; reconnect after motion stops; references lost",
         )
     audit("stop")
-    return {"ok": True}
+    return {"ok": sent, "stop_sent": sent, "physical_stop_confirmed": False}

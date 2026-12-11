@@ -1,4 +1,4 @@
-import { api } from "../api.js";
+import { api } from "../api.js?v=2";
 
 const $ = (id) => document.getElementById(id);
 const buttons = [$("stepcheck-x"), $("stepcheck-y"), $("stepcheck-xy")].filter(Boolean);
@@ -29,7 +29,16 @@ function toleranceValue() {
 
 function renderResult(result) {
   if (!results || !result) return;
-  const rows = Object.entries(result.axes || {}).map(([axis, item]) => {
+  const rows = Object.entries(result.axes || {}).flatMap(([axis, summary]) => {
+    const names = {home_start: "Начало", opposite: "Другой край", home_return: "Возврат"};
+    const sides = {motor: "у мотора", far: "от мотора"};
+    const contacts = Object.entries(summary.endstops || {});
+    if (!contacts.length) return [[axis, summary]];
+    return contacts.map(([phase, check]) => [
+      `${axis} · ${names[phase]} (${sides[check.side] || "—"})`,
+      {...check, referenced: summary.referenced},
+    ]);
+  }).map(([axis, item]) => {
     const status = item.status === "OK" ? "✓ OK" : "⚠ STEP_LOSS";
     const cls = item.status === "OK" ? "ok" : "error";
     const delta = Number.isFinite(Number(item.delta_steps)) ? Number(item.delta_steps) : "—";

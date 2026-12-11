@@ -4,9 +4,11 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, ConfigDict, Field
 
 from flowengine.api.deps import AppContext, get_ctx
 from flowengine.api.router_motion import _wrap_errors
+from flowengine.api.router_valves import persist
 from flowengine.config_store import find_saved, load_yaml, save_yaml
 from flowengine.errors import StateError
 from flowengine.parking import park_and_finish, parking_status, restore_parking
@@ -15,6 +17,38 @@ from flowengine.state import State
 
 router = APIRouter(prefix="/api/session", tags=["session"])
 Context = Annotated[AppContext, Depends(get_ctx)]
+
+
+class HomeOffset(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    distance: float = Field(gt=0)
+
+
+@router.put("/home-offset/{axis}")
+@_wrap_errors
+async def home_offset(axis: str, body: HomeOffset, ctx: Context):
+    ctx.state.require(State.CONNECTED_IDLE)
+    if (ctx.runner.status["running"] or ctx.queue.depth or ctx.queue.faulted
+            or ctx.sender.valves.lock.locked() or ctx.sender.manual_session):
+        raise StateError("Завершите текущую операцию перед изменением отхода")
+    cfg = ctx.device_map.axis(axis)
+    device = ctx.device_map.model_dump()
+    valve = next((item for item in device["valves"] if item["axis"] == axis), None)
+    if valve is not None:
+        valve["pull_off"] = body.distance
+    elif cfg.axis_calibration is not None:
+        if not .25 <= body.distance <= 10 or body.distance >= cfg.axis_calibration.travel:
+            raise ValueError("Отход шприца должен быть от 0,25 до 10 мм и меньше полного хода")
+        item = next(item for item in device["axes"] if item["marlin_axis"] == axis)
+        item["axis_calibration"]["backoff_mm"] = body.distance
+    else:
+        raise ValueError("Для этой оси отход после HOME не настроен")
+    if ctx.profile_name != "default":
+        profile = load_yaml(find_saved("profiles", ctx.profile_name), ConfigurationProfile)
+        if profile.device_map != ctx.device_map:
+            raise StateError("Сохранённый профиль отличается от активного; сначала примените его")
+    persist(ctx, DeviceMap.model_validate(device))
+    return {"saved": True, "axis": axis, "distance": body.distance}
 
 
 @router.get("/parking")
@@ -53,7 +87,7 @@ async def capture(ctx: Context):
     if ctx.device_map.valves and await ctx.sender.valves.read():
         raise StateError("Для парковки краны должны отпустить общий концевик")
     data = ctx.device_map.model_dump()
-    data["parking"] = {"positions": {a: positions[a] for a in axes}, "feedrates": {}}
+    data["parking"].update(positions={a: positions[a] for a in axes}, feedrates={})
     device = DeviceMap.model_validate(data)
     save_yaml("profiles", profile.name, profile.model_copy(update={"device_map": device}))
     ctx.device_map = ctx.motion._map = ctx.sender._map = device

@@ -22,6 +22,7 @@ from flowengine.schemas import (
     Procedure,
     SetValveStep,
 )
+from flowengine.schemas.procedure import SetValvesStep
 
 
 def lint(proc: Procedure, dm: DeviceMap) -> list[str]:
@@ -42,13 +43,15 @@ def lint(proc: Procedure, dm: DeviceMap) -> list[str]:
                 for axis in step.axes:
                     if axis not in known_axes:
                         issues.append(f"step {i}: unknown axis {axis!r}")
-        elif isinstance(step, SetValveStep):
-            if step.name not in known_valves:
-                issues.append(f"step {i}: unknown valve {step.name!r}")
-            else:
-                valve = next(v for v in dm.valves if v.name == step.name)
+        elif isinstance(step, (SetValveStep, SetValvesStep)):
+            positions = {step.name: step.position} if isinstance(step, SetValveStep) else step.positions
+            for name, position in positions.items():
+                if name not in known_valves:
+                    issues.append(f"step {i}: unknown valve {name!r}")
+                    continue
+                valve = next(v for v in dm.valves if v.name == name)
                 try:
-                    valve.position(step.position)
+                    valve.position(position)
                 except ValueError as exc:
                     issues.append(f"step {i}: {exc}")
         elif isinstance(step, HomeValveStep):

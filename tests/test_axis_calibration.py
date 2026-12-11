@@ -436,7 +436,7 @@ async def test_parallel_home_refuses_unknown_pressed_side_without_losing_session
         queue = CommandQueue(transport)
         motion = MotionModel(device, runtime.motion.feedrate_cap)
         sender = GcodeSender(queue, motion, device, EndstopHoming(device, 1), runtime.timeouts)
-        with pytest.raises(ValueError, match="сторона после запуска неизвестна"):
+        with pytest.raises(ValueError, match="сторона нажатия неизвестна"):
             await sender.home(["Y"])
         assert motion.homed["Y"] is False
         assert sender.reference_counts == {}

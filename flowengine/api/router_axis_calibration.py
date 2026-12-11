@@ -502,11 +502,14 @@ async def shutdown(ctx: AppContext) -> None:
 async def readiness(ctx: Context):
     axes = {}
     device_map = ctx.device_map
-    if ctx.profile_name != "default":
+    if (ctx.profile_name != "default" and ctx.state.state == State.CONNECTED_IDLE
+            and not ctx.sender.manual_session):
         try:
-            device_map = load_yaml(
-                find_saved("profiles", ctx.profile_name), ConfigurationProfile
-            ).device_map
+            # большой журнал профиля не должен задерживать концевики и стоп
+            profile = await asyncio.to_thread(
+                load_yaml, find_saved("profiles", ctx.profile_name), ConfigurationProfile
+            )
+            device_map = profile.device_map
         except Exception:
             device_map = ctx.device_map
     for axis_name in ("X", "Y"):

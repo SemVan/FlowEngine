@@ -200,11 +200,25 @@ class SetParamStep(_Step):
     value: float | int | str | bool
 
 
+class SetValvesStep(_Step):
+    op: Literal["set_valves"]
+    positions: dict[str, Annotated[str, Field(min_length=1)]] = Field(min_length=2)
+
+
 class SetValveStep(_Step):
     op: Literal["set_valve"]
     name: str
     position: str = Field(min_length=1)
     feedrate: NumberValue | None = None
+    acceleration: NumberValue | None = None
+
+
+ParallelMotion = Annotated[SetValveStep | MoveStep | MoveForStep | PumpStep, Field(discriminator="op")]
+
+
+class ParallelStep(_Step):
+    op: Literal["parallel"]
+    steps: list[ParallelMotion] = Field(min_length=2, max_length=25)
     acceleration: NumberValue | None = None
 
 
@@ -253,19 +267,81 @@ class CallStep(_Step):
     parameters: dict[str, float | int | str | bool] = Field(default_factory=dict)
 
 
-class RepeatStep(_Step):
+class LoopRamp(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    start: Annotated[float, Field(strict=True)]
+    increment: Annotated[float, Field(strict=True)]
+
+
+class LoopLaw(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    kind: Literal["law"]
+    law: Literal["linear", "ease_in", "ease_out", "ease_in_out"]
+    start: Annotated[float, Field(strict=True)]
+    end: Annotated[float, Field(strict=True)]
+
+
+class LoopCurvePoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    repeat: Annotated[int, Field(strict=True, ge=1, le=1000)]
+    value: Annotated[float, Field(strict=True)]
+
+
+class LoopCurve(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["curve"]
+    interpolation: Literal["linear", "smooth", "step"]
+    points: list[LoopCurvePoint] = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def check_point_order(self):
+        if any(a.repeat >= b.repeat for a, b in zip(self.points, self.points[1:])):
+            raise ValueError("curve point repeats must be strictly increasing")
+        return self
+
+
+class _RepeatSettings(_Step):
+    times: int | ParameterReference
+    overrides: dict[
+        Annotated[str, Field(pattern=r"^[1-9][0-9]{0,3}$")],
+        dict[str, bool | int | float | str],
+    ] = Field(default_factory=dict)
+    ramps: dict[str, LoopRamp | LoopLaw | LoopCurve] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_iterations(self):
+        if isinstance(self.times, int) and not 1 <= self.times <= 1000:
+            raise ValueError("repeat times must be between 1 and 1000")
+        if isinstance(self.times, int) and any(int(i) > self.times for i in self.overrides):
+            raise ValueError("override iteration exceeds loop times")
+        if isinstance(self.times, int) and any(
+            isinstance(rule, LoopCurve) and rule.points[-1].repeat > self.times
+            for rule in self.ramps.values()
+        ):
+            raise ValueError("curve point repeat exceeds loop times")
+        return self
+
+
+class RepeatStep(_RepeatSettings):
     """Repeat a reusable named procedure a bounded number of times."""
 
     op: Literal["repeat"]
     procedure: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-    times: int | ParameterReference
     parameters: dict[str, float | int | str | bool] = Field(default_factory=dict)
 
+    source_revision: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
+
     @model_validator(mode="after")
-    def bounded_times(self):
-        if isinstance(self.times, int) and not 1 <= self.times <= 1000:
-            raise ValueError("repeat times must be between 1 and 1000")
+    def require_source_revision(self):
+        if (self.overrides or self.ramps) and self.source_revision is None:
+            raise ValueError("named repeat settings require source_revision")
         return self
+
+
+class RepeatInlineStep(_RepeatSettings):
+    op: Literal["repeat_inline"]
+    times: Annotated[int, Field(strict=True, ge=1, le=1000)] | ParameterReference
+    steps: list[Step] = Field(min_length=1)
 
 
 class ProcedureParameter(BaseModel):
@@ -306,6 +382,7 @@ Step = Annotated[
     | DwellStep
     | SetParamStep
     | SetValveStep
+    | SetValvesStep
     | HomeValveStep
     | WaitPressureStep
     | LogStep
@@ -319,9 +396,14 @@ Step = Annotated[
     | ReferenceTestStep
     | CallStep
     | RepeatStep
+    | RepeatInlineStep
+    | ParallelStep
     | RequireSetupStep,
     Field(discriminator="op"),
 ]
+
+
+RepeatInlineStep.model_rebuild()
 
 
 class Procedure(BaseModel):

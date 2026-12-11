@@ -1,12 +1,31 @@
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 from fastapi.testclient import TestClient
 
+from flowengine import desktop
 from flowengine.desktop_session import DesktopSession
 from flowengine.state import State
+
+
+def test_desktop_data_directory_selection(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLOWENGINE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(desktop.sys, "frozen", False, raising=False)
+    assert desktop._data_dir(None) == Path(desktop.__file__).resolve().parents[1] / "personal-data"
+
+    default = tmp_path / "user-data"
+    monkeypatch.setattr(desktop, "user_data_path", lambda *args, **kwargs: default)
+    monkeypatch.setattr(desktop.sys, "frozen", True)
+    assert desktop._data_dir(None) == default.resolve()
+
+    env = tmp_path / "profile-data"
+    explicit = tmp_path / "test-data"
+    monkeypatch.setenv("FLOWENGINE_CONFIG_DIR", str(env))
+    assert desktop._data_dir(None) == env.resolve()
+    assert desktop._data_dir(explicit) == explicit.resolve()
 
 
 def test_save_validate_and_busy_gate(tmp_path, monkeypatch):
